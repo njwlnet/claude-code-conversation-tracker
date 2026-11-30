@@ -1,7 +1,7 @@
 import type { SessionMessage } from 'claude-code'
 
 import type { ActionItem, Decision, Question, Sidequest, Tracker } from '../types'
-import { BRIEF, BRIEF_MAX, POSTMORTEM_MARK, withoutNote } from './brief'
+import { BRIEF, BRIEF_MAX, isTrackerRequest, withoutNote } from './brief'
 
 // What the updater may ask for after one exchange. The model only proposes;
 // applyChanges decides what lands.
@@ -52,10 +52,10 @@ function lastPromptAt(messages: readonly SessionMessage[]): number {
   return -1
 }
 
-// Whether the turn that just ended answered the Post-mortem button's request:
-// that exchange adds nothing to the tracker.
+// Whether the turn that just ended answered one of the tracker's own requests
+// (the post-mortem, the pull request description): that exchange adds nothing.
 export function isPostmortemTurn(messages: readonly SessionMessage[]): boolean {
-  return messages[lastPromptAt(messages)]?.text.includes(POSTMORTEM_MARK) === true
+  return isTrackerRequest(messages[lastPromptAt(messages)]?.text ?? '')
 }
 
 // The latest exchange: the person's last prompt and everything Claude wrote
@@ -88,7 +88,7 @@ export function earlierStretches(messages: readonly SessionMessage[], size: numb
     const isPrompt = message.role === 'user' && (message.toolResults ?? []).length === 0
     const text = isPrompt ? withoutNote(message.text.trim()) : message.text.trim()
     if (!(isPrompt || message.role === 'assistant') || text === '' || text.startsWith('<')) return []
-    if (text.includes(POSTMORTEM_MARK)) return []
+    if (isTrackerRequest(text)) return []
     const tag = isPrompt ? 'person' : 'claude'
 
     return [`<${tag}>\n${text.slice(0, size - 40)}\n</${tag}>`]
@@ -259,7 +259,7 @@ export function parseChanges(reply: string): Changes | undefined {
   return changes
 }
 
-function sameText(a: string, b: string): boolean {
+export function sameText(a: string, b: string): boolean {
   const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
   return plain(a) === plain(b)

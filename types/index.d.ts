@@ -78,10 +78,31 @@ export type Rule = {
   hits?: number
 }
 
+// The git branch a conversation works on: its repository (the main copy, so
+// worktrees of one repository count as one), the branch, and the branch work
+// lands on. Absent off git and on the default branch.
+export type BranchRef = { repo: string; name: string; base?: string }
+
+// The latest earlier conversation on this branch with work left, offered for
+// carrying over: what it holds, as the pane's offer says it.
+export type CarryOffer = {
+  from: string
+  title: string
+  savedAt: string
+  branch: string
+  open: number
+  decisions: number
+  hasBrief: boolean
+}
+
 export type Tracker = {
   // What the conversation is about, and what the person wants from it: filled
   // in by the updater once clear, or set by the person; absent until then.
   title?: string
+  branch?: BranchRef
+  // The earlier conversation whose work was carried in, or whose offer was
+  // declined: either way it isn't offered again.
+  carry?: { from: string; status: 'carried' | 'declined' }
   goal?: string
   task?: string
   guardrails?: string
@@ -107,6 +128,6 @@ export type Side = { agent: string; title: string; tracker: Tracker }
 
 declare module 'claude-code' {
   interface PluginState {
-    'conversation-tracker': { tracker: Shaped<Tracker>; isClosed: boolean; note: string | null; replyingTo: string | null; showDismissed: boolean; loadedFor: string | null; openSides: string[]; hiddenDone: Kind[] }
+    'conversation-tracker': { tracker: Shaped<Tracker>; isClosed: boolean; note: string | null; replyingTo: string | null; showDismissed: boolean; loadedFor: string | null; openSides: string[]; hiddenDone: Kind[]; offer: CarryOffer | null }
   }
 }

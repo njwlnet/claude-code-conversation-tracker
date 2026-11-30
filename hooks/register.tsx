@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { ActionItem, Decision, Entry, Framing, Kind, Question, Rule, Side, Sidequest, Tracker } from '../types'
-import { askNote, BRIEF, BRIEF_LABEL, BRIEF_SECTION, briefSection, markAsked, postmortemRequest, unasked } from './brief'
+import type { ActionItem, BranchRef, CarryOffer, Decision, Entry, Framing, Kind, Question, Rule, Side, Sidequest, Tracker } from '../types'
+import { askNote, BRIEF, BRIEF_LABEL, BRIEF_SECTION, briefSection, markAsked, postmortemRequest, prRequest, unasked } from './brief'
+import { branchKey, branchOf, carryOver, copyFromGit, GIT_BRANCH, GIT_DEFAULT, GIT_WHERE, latestOffer, sameBranch } from './branch'
+import type { WorkingCopy } from './branch'
 import { add, dismiss, edit, find, frame, onSide, restore, toggle, toggleSide } from './edits'
 import { editLine, ENTRY_SYSTEM, entryPrompt, parseEntry } from './entry'
 import {
@@ -73,6 +75,10 @@ const showDismissed = atom({ plugin: 'conversation-tracker', key: 'showDismissed
 // What the updater is doing, drawn under the summary: null when idle.
 const note = atom({ plugin: 'conversation-tracker', key: 'note' } as const, null)
 
+// An earlier conversation on this branch whose unfinished work the pane
+// offers to carry over: null when there's none, or it was taken or declined.
+const offer = atom({ plugin: 'conversation-tracker', key: 'offer' } as const, null)
+
 const MODEL = 'claude-sonnet-5-5'
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -117,6 +123,7 @@ function asText(t: Tracker): string {
     t.title ?? 'Untitled conversation',
     `Goal: ${t.goal ?? 'not clear yet'}`,
     ...BRIEF.flatMap(part => [`${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`, ...(part === 'guardrails' ? checks : [])]),
+    ...(t.branch === undefined ? [] : [`Branch: ${t.branch.name}`]),
     summary(t),
     ...section(
       'Action items',
@@ -271,6 +278,7 @@ async function load($: EngineInterface): Promise<void> {
   }
   await update($, replyingTo, () => null)
   await update($, note, () => null)
+  await update($, offer, () => null)
   await update($, showDismissed, () => false)
   await update($, loadedFor, () => conversation)
   if (saved === undefined) await persist($)
@@ -351,6 +359,149 @@ async function requestPostmortem($: EngineInterface): Promise<void> {
   await flashStatus($, 'Asked Claude for the post-mortem. Its reply will link the page.', 15_000)
 }
 
+// --- Memory per branch ---
+
+// How many conversations a branch remembers, newest kept.
+const MAX_LISTED = 20
+
+function ids(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((one): one is string => typeof one === 'string') : []
+}
+
+// Which branch this conversation is on, kept on its tracker, and the
+// conversation listed under that branch for later ones to find. Off git, on
+// the default branch, or where the engine can't say: none. Says whether the
+// branch changed.
+// The session's working copy, asked of git. Null outside a repository; a
+// rejection where git can't run (not installed, files on another machine).
+async function workingCopy($: EngineInterface): Promise<WorkingCopy | null> {
+  const git = async (argv: readonly string[]) => {
+    const ran = await $.process.run(argv, { timeoutMs: 5_000 })
+
+    return ran.exitCode === 0 ? ran.stdout : ''
+  }
+  const where = await git(GIT_WHERE)
+  if (where.trim() === '') return null
+
+  return copyFromGit(where, await git(GIT_BRANCH), await git(GIT_DEFAULT))
+}
+
+async function noteBranch($: EngineInterface): Promise<boolean> {
+  // Where git can't answer, the branch stays as noted: only an answer moves it.
+  let copy: WorkingCopy | null
+  try {
+    copy = await workingCopy($)
+  } catch {
+    return false
+  }
+  const ref = branchOf(copy)
+  const before = (await read($, tracker)).branch
+  const isSame = ref === undefined ? before === undefined : sameBranch(ref, before) && ref.base === before?.base
+  if (!isSame) {
+    await changeTracker($, now => {
+      const { branch: _, ...rest } = now ?? EMPTY
+
+      return ref === undefined ? rest : { ...rest, branch: ref }
+    })
+  }
+  if (ref !== undefined) {
+    const key = branchKey(ref)
+    const conversation = await $.session.id()
+    const listed = ids(await $.store.get(key))
+    if (!listed.includes(conversation)) await $.store.set(key, [...listed, conversation].slice(-MAX_LISTED))
+  }
+
+  return !isSame
+}
+
+// The saved trackers of the other conversations listed under the branch.
+async function earlierOn($: EngineInterface, ref: BranchRef): Promise<{ conversation: string; savedAt: string; tracker: Tracker }[]> {
+  const self = await $.session.id()
+  const found: { conversation: string; savedAt: string; tracker: Tracker }[] = []
+  for (const conversation of ids(await $.store.get(branchKey(ref)))) {
+    if (conversation === self) continue
+    const path = await trackerFile($, conversation)
+    const saved = (await $.fs.exists(path)) ? decode(await $.fs.read(path)) : undefined
+    if (saved !== undefined && sameBranch(saved.tracker.branch, ref)) {
+      found.push({ conversation, savedAt: saved.savedAt, tracker: saved.tracker })
+    }
+  }
+
+  return found
+}
+
+// What the pane offers to carry over: the latest earlier conversation on this
+// branch with work left, unless this one already took or declined an offer.
+async function refreshOffer($: EngineInterface): Promise<void> {
+  const t = await read($, tracker)
+  const found = t.branch === undefined || t.carry !== undefined ? undefined : latestOffer(await $.session.id(), t.branch, await earlierOn($, t.branch))
+  await update($, offer, () => found ?? null)
+}
+
+function offerLine(one: CarryOffer): string {
+  return [
+    ...(one.open === 0 ? [] : [`${one.open} open`]),
+    ...(one.decisions === 0 ? [] : [`${one.decisions} ${one.decisions === 1 ? 'decision' : 'decisions'}`]),
+    ...(one.hasBrief ? ['brief set'] : []),
+  ].join(' · ')
+}
+
+// Carry over: the earlier conversation's tracker, read afresh, merged in.
+async function carryFrom($: EngineInterface, from: CarryOffer): Promise<string> {
+  const path = await trackerFile($, from.from)
+  const saved = (await $.fs.exists(path)) ? decode(await $.fs.read(path)) : undefined
+  if (saved === undefined) {
+    await update($, offer, () => null)
+
+    return `Couldn't read "${from.title}" to carry it over.`
+  }
+  let count = 0
+  await changeTracker($, now => {
+    const result = carryOver(now ?? EMPTY, saved.tracker, from.from)
+    count = result.count
+
+    return result.tracker
+  })
+  await update($, offer, () => null)
+  const said = `Carried over ${count} ${count === 1 ? 'item' : 'items'}${from.hasBrief ? ' and the brief' : ''} from "${from.title}".`
+  await flashStatus($, said, 15_000)
+
+  return said
+}
+
+async function declineCarry($: EngineInterface, from: CarryOffer): Promise<void> {
+  await changeTracker($, now => ({ ...(now ?? EMPTY), carry: { from: from.from, status: 'declined' } }))
+  await update($, offer, () => null)
+}
+
+// Write PR description, or /tracker pr: sends Claude this tracker and the
+// earlier ones on the branch (the three latest, oldest first), asking for a
+// pull request description it drafts for the person's OK. On a timer, as the
+// post-mortem is, since a command's hook can't send a message itself.
+async function requestPr($: EngineInterface): Promise<string> {
+  const t = await read($, tracker)
+  if (t.branch === undefined) return "This conversation isn't on a branch of its own, so there's no pull request to describe."
+  const branch = t.branch
+  const earlier = (await earlierOn($, branch))
+    .sort((a, b) => a.savedAt.localeCompare(b.savedAt))
+    .slice(-3)
+    .map(one => ({ title: one.tracker.title ?? 'Untitled conversation', savedAt: one.savedAt, tracker: one.tracker }))
+  const text = prRequest(t, branch, earlier)
+  $.clock.after(0, () => {
+    $.prompt
+      .submit({ text })
+      .catch(async (error: unknown) => {
+        const why = (error instanceof Error ? error.message : String(error)).slice(0, 80)
+        await flashStatus($, `Couldn't ask Claude for the PR description (${why}).`, 15_000)
+      })
+      .catch(() => undefined)
+  })
+  const said = 'Asked Claude for a PR description. It shows you the draft before it touches the pull request.'
+  await flashStatus($, said, 15_000)
+
+  return said
+}
+
 // The word after /tracker that sets each field at the top, and how a reply
 // names it.
 const FRAME_WORD: Record<Framing, string> = { title: 'title', goal: 'goal', task: 'task', guardrails: 'guardrails', doneWhen: 'done' }
@@ -392,7 +543,7 @@ const SECTION: Record<Kind, string> = {
   sidequest: 'Sidequests',
 }
 const USAGE =
-  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, /tracker rule path <glob>, rule only <folder> or rule command <words> (guardrail checks; /tracker rules lists them), or /tracker postmortem. Type each on its own.'
+  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, /tracker rule path <glob>, rule only <folder> or rule command <words> (guardrail checks; /tracker rules lists them), /tracker carry (bring over an earlier conversation\'s open work on this branch), /tracker pr (a pull request description), or /tracker postmortem. Type each on its own.'
 
 // Reads what the person typed into an item's fields (owner, due date, reason)
 // with the same model as the updater; the words as typed if that fails.
@@ -679,6 +830,11 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && e.reason === 'answer') {
+      // A checkout during the turn moves the conversation to another branch.
+      queue = queue
+        .then(() => noteBranch($))
+        .then(changed => (changed ? refreshOffer($) : undefined))
+        .catch(() => undefined)
       const messages = await $.session.messages()
       // The post-mortem's own exchange adds nothing.
       const exchange = 'deny' in messages || isPostmortemTurn(messages) ? undefined : latestExchange(messages, e.answer)
@@ -721,6 +877,12 @@ export const register: Register = on => {
       // A pane that can't open now waits for /tracker or the Show tracker button.
       openPane($).catch(() => undefined)
     }
+    // Which branch this is, and whether an earlier conversation on it left
+    // work to carry over: in the background, so the start isn't held up.
+    queue = queue
+      .then(() => noteBranch($))
+      .then(() => refreshOffer($))
+      .catch(() => undefined)
 
     return next(e)
   })
@@ -847,6 +1009,21 @@ export const register: Register = on => {
       return { text: `Updated ${SECTION[found.kind].toLowerCase()}: ${editLine(found.kind, entry)}` }
     }
     if (/^show$/i.test(typed)) return { text: asText(await read($, tracker)) }
+    // Typed right after the start, these can beat its background branch check.
+    if (/^(pr|carry)$/i.test(typed)) await noteBranch($).catch(() => false)
+    if (/^pr$/i.test(typed)) return { text: await requestPr($) }
+    if (/^carry$/i.test(typed)) {
+      const t = await read($, tracker)
+      if (t.branch === undefined) return { text: "This conversation isn't on a branch of its own, so there's nothing to carry over." }
+      if (t.carry?.status === 'carried') return { text: 'This conversation already carried over earlier work.' }
+      // Asked for by name: a declined offer is looked for again.
+      if (t.carry?.status === 'declined') await changeTracker($, now => { const { carry: _, ...rest } = now ?? EMPTY; return rest })
+      await refreshOffer($)
+      const found = await read($, offer)
+      if (found === null) return { text: `Nothing to carry over: no earlier conversation on ${t.branch.name} has open work, decisions or a brief.` }
+
+      return { text: await carryFrom($, found) }
+    }
     if (/^post-?mortem$/i.test(typed)) {
       await requestPostmortem($)
 
@@ -919,6 +1096,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const t = await read($, tracker)
     const status = await read($, note)
+    const carryOffer = await read($, offer)
 
     // Each action item's checkbox: a click ticks or unticks it.
     const checkbox = (id: string, glyph: string, isFinished: boolean) => (
@@ -1235,6 +1413,20 @@ export const register: Register = on => {
           <Text>{summary(t)}</Text>
         </Box>
         {status === null ? null : <Text dimColor>{status}</Text>}
+        {carryOffer === null ? null : (
+          <Box key="offer" flexDirection="column" marginTop={1}>
+            <Text>
+              <Text bold>Earlier on {carryOffer.branch}:</Text> {offerLine(carryOffer)}
+            </Text>
+            <Text dimColor>
+              From "{carryOffer.title}" ({shortDate(carryOffer.savedAt.slice(0, 10))})
+            </Text>
+            <Box flexDirection="row" gap={1}>
+              <Button key="carry" label="Carry over" onPress={() => carryFrom($, carryOffer)} />
+              <Button key="carry-no" label="Not now" plain dimColor onPress={() => declineCarry($, carryOffer)} />
+            </Box>
+          </Box>
+        )}
         <Box flexDirection="column" marginTop={1}>
           {heading('action')}
           {actions.length === 0 ? <Text dimColor>None yet.</Text> : sectionRows('action', actions, actionRow)}
@@ -1319,6 +1511,15 @@ export const register: Register = on => {
                   </Box>
                 ))
               : null}
+          </Box>
+        )}
+        {t.branch === undefined ? null : (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Pull request</Text>
+            <Text dimColor>A description for {t.branch.name}, shown to you as a draft before Claude touches the pull request.</Text>
+            <Box marginTop={1}>
+              <Button key="pr" label="Write PR description" onPress={() => requestPr($)} />
+            </Box>
           </Box>
         )}
         {isEmpty(t) ? null : (

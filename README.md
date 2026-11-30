@@ -59,6 +59,8 @@ Needs Claude Code 2.1.309 or later. Conversations already open pick it up after 
 - **Helper agents.** Each helper agent the conversation starts gets its own small tracker under **Helper agents**.
 - **Post-mortem.** **Write post-mortem** at the bottom (or `/tracker postmortem`) sends Claude the tracker and asks for a report page: the brief and whether Done was met, what was completed, decisions, questions answered and left open, what's still open, and side quests worth considering next. It's published as a private Artifact where the session can, or written as one HTML file beside the tracker's saved file.
 - **Per conversation.** Each conversation's tracker is saved to its own file and comes back when you return to it. **Scan earlier messages** (or `/tracker scan`) fills a tracker from a conversation that began before it was installed.
+- **Picks up where the branch left off.** On a git branch of its own (not the default one), a conversation remembers the branch. A new conversation on a branch earlier ones worked on gets an offer, **Earlier on feature/x: 3 open · 2 decisions · brief set**. **Carry over** brings in the latest earlier conversation's open items, decisions, brief and guardrail checks, and **Not now** declines for good. Each conversation keeps its own tracker, so two sessions open on one branch never overwrite each other. Worktrees of one repository count as one.
+- **Pull request description.** On a branch, **Write PR description** (or `/tracker pr`) sends Claude this tracker and the earlier ones on the branch, and asks for a description: summary, changes, decisions, how it was tested, open questions. Claude reads the branch's log and diff, shows you the draft, and creates or edits the pull request only after you say so.
 
 ## Commands
 
@@ -79,6 +81,8 @@ Needs Claude Code 2.1.309 or later. Conversations already open pick it up after 
 /tracker rule command <words>     ask before running matching commands (or /regex/)
 /tracker rule on <id>             also off <id>; dismiss <id> and restore <id> work too
 /tracker rules                    list the checks
+/tracker carry                    carry over an earlier conversation's open work on this branch
+/tracker pr                       ask Claude for a pull request description
 /tracker postmortem               ask Claude for the post-mortem page
 ```
 

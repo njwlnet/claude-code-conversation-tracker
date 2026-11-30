@@ -1,4 +1,4 @@
-import type { Brief, Tracker } from '../types'
+import type { Brief, BranchRef, Tracker } from '../types'
 import { describe } from './rules'
 
 // The brief after the goal: Task, Guardrails, Done. When a part is missing,
@@ -88,7 +88,7 @@ export const POSTMORTEM_MARK = 'Post-mortem request from the conversation tracke
 // mod's own bookkeeping too.
 function forReport(t: Tracker): Tracker {
   const kept = <T extends { dismissed?: true }>(items: T[] | undefined) => (items ?? []).filter(item => item.dismissed !== true)
-  const { asked: _, rulesFor: __, ...rest } = t
+  const { asked: _, rulesFor: __, carry: ___, ...rest } = t
 
   return {
     ...rest,
@@ -120,6 +120,56 @@ export function postmortemRequest(t: Tracker, fallbackPath: string): string {
     '<tracker>',
     JSON.stringify(forReport(t), null, 1),
     '</tracker>',
+  ].join('\n')
+}
+
+// The pull request description: a message the Write PR description button
+// sends Claude, carrying this tracker and the earlier ones on the branch.
+// Claude drafts; it creates or edits the pull request only on the person's
+// word. Marked like the post-mortem, so the updater leaves the exchange alone.
+export const PR_MARK = 'Pull request description request from the conversation tracker.'
+
+// Whether a message is one of the tracker's own requests to Claude.
+export function isTrackerRequest(text: string): boolean {
+  return text.includes(POSTMORTEM_MARK) || text.includes(PR_MARK)
+}
+
+export function prRequest(
+  t: Tracker,
+  branch: BranchRef,
+  earlier: readonly { title: string; savedAt: string; tracker: Tracker }[],
+): string {
+  const base = branch.base ?? 'the default branch'
+
+  return [
+    PR_MARK,
+    '',
+    `Draft a pull request description for the branch ${branch.name} (into ${base}), from the trackers below, this conversation, and the branch's own changes: read them with git (the log and the diff against ${base}), changing nothing.`,
+    'Write it as the pull request body, in this order:',
+    '1. Summary: what changed and why, in two to four sentences.',
+    '2. Changes: the main changes, as bullets.',
+    '3. Decisions: each with its reason.',
+    "4. How it was tested: what was actually run or checked, from Done (doneWhen) and the conversation. Say plainly what wasn't tested.",
+    '5. Open questions and follow-ups: unfinished action items, unresolved questions, open sidequests.',
+    "Keep it plain and short enough to read in a minute. Leave out anything private that doesn't belong in a pull request.",
+    "Show the draft in your reply, with a suggested title. Don't push, create a pull request or edit one until the person says so. Then use gh: create it if the branch has none, else replace its description.",
+    '',
+    '<tracker>',
+    JSON.stringify(forReport(t), null, 1),
+    '</tracker>',
+    ...(earlier.length === 0
+      ? []
+      : [
+          '',
+          'Earlier conversations on this branch, oldest first:',
+          '<earlier>',
+          JSON.stringify(
+            earlier.map(one => ({ title: one.title, savedAt: one.savedAt, tracker: forReport(one.tracker) })),
+            null,
+            1,
+          ),
+          '</earlier>',
+        ]),
   ].join('\n')
 }
 

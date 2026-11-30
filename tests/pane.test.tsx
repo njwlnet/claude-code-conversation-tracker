@@ -6,7 +6,8 @@ import type { Rule, Tracker } from '../types'
 import { add, dismiss, edit, restore } from '../hooks/edits'
 import { editLine, parseEntry } from '../hooks/entry'
 import { decode, encode } from '../hooks/saved'
-import { ASK_MARK, askNote, briefSection, POSTMORTEM_MARK, postmortemRequest, unasked } from '../hooks/brief'
+import { ASK_MARK, askNote, briefSection, POSTMORTEM_MARK, postmortemRequest, PR_MARK, unasked } from '../hooks/brief'
+import { branchOf, carryOver, copyFromGit, GIT_BRANCH, GIT_DEFAULT, GIT_WHERE, latestOffer } from '../hooks/branch'
 import { checkReason, countHit, isInside, matchCall, matchesCommand, matchesPath, proposal, rulesPrompt } from '../hooks/rules'
 import { applyChanges, buildPrompt, earlierStretches, isPostmortemTurn, latestExchange, parseChanges } from '../hooks/updater'
 
@@ -1626,4 +1627,262 @@ test('a suggestion that finds only checks already there says so', async ($, on) 
   expect((await command.run($, 'guardrails Leave the migrations alone')).text).toBe(
     'Set the guardrails: Leave the migrations alone\nThe checks that fit these guardrails are already there.',
   )
+})
+
+// --- Memory per branch, and the pull request description ---
+
+const ON_PRICING = { repo: '/repo', name: 'feature/pricing', base: 'main' }
+const EARLIER_AT = '/home/test/.claude/conversation-tracker/conv-0.json'
+const PRICING_KEY = 'branch:/repo#feature/pricing'
+
+// The working copy the session is in, as git answers the mod's questions: a
+// worktree of /repo, on `branch`, origin's default `defaultBranch`.
+function onBranch(on: On, branch: string | null, defaultBranch: string | null = 'main') {
+  on('process.run', ($, e) => {
+    const asked = e.argv.join(' ')
+    const out =
+      asked === GIT_WHERE.join(' ')
+        ? '/repo/.worktrees/b\n/repo/.git\n'
+        : asked === GIT_BRANCH.join(' ')
+          ? `${branch ?? ''}\n`
+          : asked === GIT_DEFAULT.join(' ') && defaultBranch !== null
+            ? `origin/${defaultBranch}\n`
+            : ''
+
+    return { value: { exitCode: out.trim() === '' ? 1 : 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 60 && !check(); i += 1) await flush()
+}
+
+const EARLIER: Tracker = {
+  ...SAMPLE,
+  title: 'Pricing page',
+  task: 'Launch paid plans',
+  guardrails: "Don't touch migrations",
+  rules: [{ ...MIGRATIONS, hits: 3 }],
+  rulesFor: "Don't touch migrations",
+  branch: ON_PRICING,
+}
+
+test('the branch is noted on a feature branch, never on the default one or off git', () => {
+  const copy = { root: '/repo/.worktrees/b', mainRoot: '/repo', branch: 'feature/pricing', defaultBranch: 'main' }
+  expect(branchOf(copy)).toEqual(ON_PRICING)
+  expect(branchOf({ ...copy, branch: 'main' })).toBeUndefined()
+  expect(branchOf({ ...copy, branch: 'master', defaultBranch: null })).toBeUndefined()
+  expect(branchOf({ ...copy, branch: 'develop', defaultBranch: 'develop' })).toBeUndefined()
+  expect(branchOf({ ...copy, branch: null })).toBeUndefined()
+  expect(branchOf(null)).toBeUndefined()
+  // A copy that's its own main one (no worktree) is the repository itself.
+  expect(branchOf({ ...copy, root: '/solo', mainRoot: null })?.repo).toBe('/solo')
+})
+
+test('the offer is the latest earlier conversation on the same branch with work left', () => {
+  const at = (conversation: string, savedAt: string, tracker: Tracker) => ({ conversation, savedAt, tracker })
+  const finished: Tracker = { actions: [{ id: 'a1', text: 'Done thing', status: 'done' }], questions: [], decisions: [], branch: ON_PRICING }
+  const offer = latestOffer('conv-9', ON_PRICING, [
+    at('conv-0', '2026-11-28T09:00:00Z', EARLIER),
+    at('conv-1', '2026-11-30T09:00:00Z', finished),
+    at('conv-2', '2026-11-30T10:00:00Z', { ...EARLIER, branch: { ...ON_PRICING, name: 'other' } }),
+    at('conv-9', '2026-11-30T11:00:00Z', EARLIER),
+  ])
+  // The newest has nothing left, another is on another branch, and one is this conversation.
+  expect(offer).toEqual({ from: 'conv-0', title: 'Pricing page', savedAt: '2026-11-28T09:00:00Z', branch: 'feature/pricing', open: 5, decisions: 3, hasBrief: true })
+})
+
+test('carrying over brings the brief where none is set, the checks, and what is unfinished, under new ids', () => {
+  const into: Tracker = {
+    title: 'Pricing checkout',
+    task: 'Build checkout',
+    actions: [{ id: 'a1', text: 'Book onboarding call with the design partner', status: 'open' }],
+    questions: [],
+    decisions: [],
+  }
+  const { tracker: t, count } = carryOver(into, EARLIER, 'conv-0')
+  // This conversation's own title and task stay; the empty parts fill.
+  expect(t.title).toBe('Pricing checkout')
+  expect(t.task).toBe('Build checkout')
+  expect(t.guardrails).toBe("Don't touch migrations")
+  expect(t.rulesFor).toBe("Don't touch migrations")
+  // Open items only, none repeated, renumbered after this conversation's own.
+  expect(t.actions.map(item => [item.id, item.text])).toEqual([
+    ['a1', 'Book onboarding call with the design partner'],
+    ['a2', 'Send revised proposal to client'],
+    ['a3', 'Set up the Stripe test account'],
+  ])
+  expect(t.actions[1]).toMatchObject({ owner: 'me', due: '2026-11-07', status: 'open' })
+  expect(t.questions.map(item => item.text)).toEqual(['What is the launch date?', 'Does the free tier need a seat limit?'])
+  expect(t.decisions).toHaveLength(3)
+  // The check comes as it was, on, without the earlier conversation's hits.
+  expect(t.rules).toEqual([{ id: 'r1', kind: 'path', pattern: 'migrations/**', reason: "Don't touch migrations", isOn: true }])
+  expect(t.carry).toEqual({ from: 'conv-0', status: 'carried' })
+  expect(count).toBe(2 + 2 + 3)
+})
+
+test('a conversation on a branch an earlier one worked on is offered its work, carried over in one click', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ actions: [], questions: [], decisions: [] })]])
+  const start = starting(on, saved)
+  onBranch(on, 'feature/pricing')
+  mock.store(on, { [PRICING_KEY]: ['conv-0'] })
+  mock.clock(on, { now: new Date(2026, 10, 30, 12).getTime() })
+  disks.get(saved)?.set(EARLIER_AT, encode({ version: 1, conversation: 'conv-0', savedAt: '2026-11-29T10:00:00.000Z', isClosed: false, tracker: EARLIER }))
+
+  await start($)
+  await until(() => saved.get('offer') !== null && saved.get('offer') !== undefined)
+  expect(trackerIn(saved).branch).toEqual(ON_PRICING)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^Earlier on/ }))?.text).toBe('Earlier on feature/pricing: 5 open · 3 decisions · brief set')
+  expect((await ui.find({ type: 'Text', text: /^From "/ }))?.text).toBe('From "Pricing page" (Nov 29)')
+  // On a branch, the pull request section shows.
+  expect(await ui.find({ key: 'pr' })).toBeDefined()
+  await ui.press({ key: 'carry' })
+  await ui.unmount()
+
+  expect(saved.get('offer')).toBe(null)
+  expect(trackerIn(saved)).toMatchObject({ task: 'Launch paid plans', carry: { from: 'conv-0', status: 'carried' } })
+  expect(trackerIn(saved).actions).toHaveLength(3)
+  expect(saved.get('note')).toBe('Carried over 8 items and the brief from "Pricing page".')
+  // It's saved, and the earlier conversation's file is untouched.
+  expect(savedFile(saved)?.carry).toEqual({ from: 'conv-0', status: 'carried' })
+  expect(decode(disks.get(saved)?.get(EARLIER_AT) ?? '')?.tracker).toEqual(EARLIER)
+})
+
+test('Not now declines the offer for good; /tracker carry asks for it again by name', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ actions: [], questions: [], decisions: [] })]])
+  const start = starting(on, saved)
+  onBranch(on, 'feature/pricing')
+  mock.store(on, { [PRICING_KEY]: ['conv-0'] })
+  mock.clock(on, { now: new Date(2026, 10, 30, 12).getTime() })
+  disks.get(saved)?.set(EARLIER_AT, encode({ version: 1, conversation: 'conv-0', savedAt: '2026-11-29T10:00:00.000Z', isClosed: false, tracker: EARLIER }))
+  on('command.run', () => ({ text: 'the engine' }))
+
+  await start($)
+  await until(() => saved.get('offer') !== null && saved.get('offer') !== undefined)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'carry-no' })
+  await ui.unmount()
+  expect(saved.get('offer')).toBe(null)
+  expect(trackerIn(saved).carry).toEqual({ from: 'conv-0', status: 'declined' })
+
+  const run = (args: string) =>
+    $.command.run({ command: 'tracker', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect((await run('carry')).text).toBe('Carried over 8 items and the brief from "Pricing page".')
+  expect((await run('carry')).text).toBe('This conversation already carried over earlier work.')
+})
+
+test('off a feature branch there is no offer, no pull request section, and the commands say why', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(on, saved, '{}')
+  onBranch(on, 'main')
+
+  expect((await command.run($, 'carry')).text).toBe("This conversation isn't on a branch of its own, so there's nothing to carry over.")
+  expect((await command.run($, 'pr')).text).toBe("This conversation isn't on a branch of its own, so there's no pull request to describe.")
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'pr' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Earlier on/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Write PR description sends Claude the trackers on the branch and asks for a draft before any PR is touched', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, title: 'Pricing checkout', branch: ON_PRICING, carry: { from: 'conv-0', status: 'carried' } })]])
+  const command = aCommand(on, saved, '{}')
+  mock.store(on, { [PRICING_KEY]: ['conv-0', 'conv-1'] })
+  disks.get(saved)?.set(EARLIER_AT, encode({ version: 1, conversation: 'conv-0', savedAt: '2026-11-29T10:00:00.000Z', isClosed: false, tracker: EARLIER }))
+  const sent: string[] = []
+  on('prompt.submit', ($, e) => {
+    sent.push(e.text)
+
+    return { text: e.text }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'pr' })
+  await ui.unmount()
+  await command.clock.settle()
+
+  expect(sent).toHaveLength(1)
+  const request = sent[0] ?? ''
+  expect(request.startsWith(PR_MARK)).toBe(true)
+  expect(request).toContain('for the branch feature/pricing (into main)')
+  expect(request).toContain("Don't push, create a pull request or edit one until the person says so.")
+  expect(request).toContain('"title": "Pricing checkout"')
+  expect(request).toContain('<earlier>')
+  expect(request).toContain('"title": "Pricing page"')
+  // The mod's bookkeeping stays out.
+  expect(request).not.toContain('"carry"')
+  expect(saved.get('note')).toBe('Asked Claude for a PR description. It shows you the draft before it touches the pull request.')
+
+  // The exchange it starts adds nothing to the tracker, as the post-mortem's doesn't.
+  expect(isPostmortemTurn([{ role: 'user', text: request, toolUses: [] }])).toBe(true)
+  expect((await command.run($, 'pr')).text).toBe('Asked Claude for a PR description. It shows you the draft before it touches the pull request.')
+})
+
+test('the pane opens titled Tracker', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  seat(on, saved)
+  const titles: (string | undefined)[] = []
+  on('command.register', () => ({ value: { command: 'tracker' } }))
+  on('ui.open', ($, e) => {
+    titles.push(e.title)
+
+    return { value: { isPlaced: true } }
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await until(() => titles.length > 0)
+  expect(titles[0]).toBe('Tracker')
+})
+
+test("git's answers read as the working copy: a worktree's main copy, the branch, origin's default", () => {
+  expect(copyFromGit('/repo/.worktrees/b\n/repo/.git\n', 'feature/pricing\n', 'origin/main\n')).toEqual({
+    root: '/repo/.worktrees/b',
+    mainRoot: '/repo',
+    branch: 'feature/pricing',
+    defaultBranch: 'main',
+  })
+  // The repository itself, detached, with no origin.
+  expect(copyFromGit('/solo\n/solo/.git\n', '', '')).toEqual({ root: '/solo', mainRoot: '/solo', branch: null, defaultBranch: null })
+  // Outside a repository git answers nothing.
+  expect(copyFromGit('', '', '')).toBeNull()
+})
+
+test('the checks, the carry-over offer and the pull request section draw on every surface, the terminal included', async ($, on) => {
+  const t: Tracker = {
+    ...SAMPLE,
+    guardrails: "Don't touch migrations",
+    rules: [MIGRATIONS, { ...INSTALL, isOn: false }],
+    rulesFor: "Don't touch migrations",
+    branch: ON_PRICING,
+  }
+  const offered = { from: 'conv-0', title: 'Pricing page', savedAt: '2026-11-29T10:00:00.000Z', branch: 'feature/pricing', open: 5, decisions: 3, hasBrief: true }
+  seat(on, new Map<string, unknown>([['tracker', stored(t)], ['offer', offered]]))
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ key: 'rule:r1' }))?.text).toBe('●')
+    expect((await ui.find({ key: 'rule:r2' }))?.text).toBe('○')
+    expect(await ui.find({ type: 'Text', text: /^Suggested checks/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /^Ask before editing/ }))?.text).toBe("Ask before editing migrations/** (Don't touch migrations)")
+    expect((await ui.find({ type: 'Text', text: /^Earlier on/ }))?.text).toBe('Earlier on feature/pricing: 5 open · 3 decisions · brief set')
+    expect((await ui.find({ key: 'carry' }))?.text).toBe('Carry over')
+    expect((await ui.find({ key: 'carry-no' }))?.text).toBe('Not now')
+    expect(await ui.find({ type: 'Text', text: 'Pull request' })).toBeDefined()
+    expect((await ui.find({ key: 'pr' }))?.text).toBe('Write PR description')
+    expect((await ui.find({ key: 'postmortem' }))?.text).toBe('Write post-mortem')
+    await ui.unmount()
+  }
+})
+
+test('with no checks fitting, the pane says so on the terminal as on the desktop', async ($, on) => {
+  const t: Tracker = { ...SAMPLE, guardrails: 'Keep the tone friendly', rulesFor: 'Keep the tone friendly', rules: [] }
+  seat(on, new Map<string, unknown>([['tracker', stored(t)]]))
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: 'No checks fit these guardrails. /tracker rule adds one.' })).toBeDefined()
+    await ui.unmount()
+  }
 })
