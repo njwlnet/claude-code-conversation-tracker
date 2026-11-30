@@ -1,6 +1,7 @@
 import type { SessionMessage } from 'claude-code'
 
 import type { ActionItem, Decision, Question, Sidequest, Tracker } from '../types'
+import { BRIEF, BRIEF_MAX, POSTMORTEM_MARK, withoutNote } from './brief'
 
 // What the updater may ask for after one exchange. The model only proposes;
 // applyChanges decides what lands.
@@ -14,6 +15,9 @@ export type Changes = {
   resolved: { id: string; answer: string }[]
   title?: string
   goal?: string
+  task?: string
+  guardrails?: string
+  doneWhen?: string
 }
 
 const MAX_TEXT = 120
@@ -37,22 +41,30 @@ function weekday(ms: number): string {
   return WEEKDAYS[new Date(ms).getDay()] ?? ''
 }
 
-// The latest exchange: the person's last prompt and everything Claude wrote
-// after it, ending with the turn's final answer.
-export function latestExchange(messages: readonly SessionMessage[], answer: string): string | undefined {
-  let start = -1
-
+// Where the person's last prompt sits in the messages: -1 when there is none.
+function lastPromptAt(messages: readonly SessionMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i]
 
-    if (message?.role === 'user' && message.text.trim() !== '' && (message.toolResults ?? []).length === 0) {
-      start = i
-      break
-    }
+    if (message?.role === 'user' && message.text.trim() !== '' && (message.toolResults ?? []).length === 0) return i
   }
+
+  return -1
+}
+
+// Whether the turn that just ended answered the Post-mortem button's request:
+// that exchange adds nothing to the tracker.
+export function isPostmortemTurn(messages: readonly SessionMessage[]): boolean {
+  return messages[lastPromptAt(messages)]?.text.includes(POSTMORTEM_MARK) === true
+}
+
+// The latest exchange: the person's last prompt and everything Claude wrote
+// after it, ending with the turn's final answer.
+export function latestExchange(messages: readonly SessionMessage[], answer: string): string | undefined {
+  const start = lastPromptAt(messages)
   if (start === -1) return undefined
 
-  const prompt = messages[start]?.text.trim() ?? ''
+  const prompt = withoutNote(messages[start]?.text.trim() ?? '')
   const replies = messages
     .slice(start + 1)
     .filter(message => message.role === 'assistant' && message.text.trim() !== '')
@@ -74,8 +86,9 @@ export function latestExchange(messages: readonly SessionMessage[], answer: stri
 export function earlierStretches(messages: readonly SessionMessage[], size: number): string[] {
   const parts = messages.flatMap(message => {
     const isPrompt = message.role === 'user' && (message.toolResults ?? []).length === 0
-    const text = message.text.trim()
+    const text = isPrompt ? withoutNote(message.text.trim()) : message.text.trim()
     if (!(isPrompt || message.role === 'assistant') || text === '' || text.startsWith('<')) return []
+    if (text.includes(POSTMORTEM_MARK)) return []
     const tag = isPrompt ? 'person' : 'claude'
 
     return [`<${tag}>\n${text.slice(0, size - 40)}\n</${tag}>`]
@@ -117,9 +130,13 @@ Rules:
 - Never name an item marked "dismissed", and never add it again: the person dismissed it as wrong.
 - title: only when the tracker has no title, a 2 to 6 word name for what the conversation is working on, once the exchange makes it clear.
 - goal: only when the tracker has no goal, one sentence under 120 characters on what the person wants to achieve, once the exchange makes it clear.
+- task: only when the tracker has no task, one sentence under 150 characters on what the person asked Claude to do, once the exchange makes it clear.
+- guardrails: only when the tracker has none, the limits the person set for the work (what not to touch, change, spend or risk, what must stay as it is), under 150 characters, separated by "; ". Only limits the person stated or agreed to, never ones you infer.
+- doneWhen: only when the tracker has none, what the person said finished looks like (the check that shows the work is done), under 150 characters. Only when they stated it or agreed to one Claude proposed.
+- Never add an open question asking for the task, guardrails or what done looks like: those have their own fields.
 
 Reply with JSON only, no other text, in this shape:
-{"actions":[{"text":"...","owner":"...","due":"YYYY-MM-DD"}],"questions":[{"text":"..."}],"decisions":[{"text":"...","reason":"..."}],"sidequests":[{"text":"...","why":"..."}],"updates":[{"id":"...","owner":"...","due":"YYYY-MM-DD"}],"done":[{"id":"...","how":"..."}],"resolved":[{"id":"...","answer":"..."}],"title":"...","goal":"..."}`
+{"actions":[{"text":"...","owner":"...","due":"YYYY-MM-DD"}],"questions":[{"text":"..."}],"decisions":[{"text":"...","reason":"..."}],"sidequests":[{"text":"...","why":"..."}],"updates":[{"id":"...","owner":"...","due":"YYYY-MM-DD"}],"done":[{"id":"...","how":"..."}],"resolved":[{"id":"...","answer":"..."}],"title":"...","goal":"...","task":"...","guardrails":"...","doneWhen":"..."}`
 
 function state(item: ActionItem | Question): string {
   return [item.status, item.locked === true ? 'locked' : undefined, item.dismissed === true ? 'dismissed' : undefined]
@@ -151,7 +168,7 @@ export function buildPrompt(
 
   return [
     `Today is ${weekday(now)}, ${isoDay(now)}.`,
-    `<tracker>\nTitle: ${t.title ?? '(none)'}\nGoal: ${t.goal ?? '(none)'}\n${lines.length === 0 ? '(no items)' : lines.join('\n')}\n</tracker>`,
+    `<tracker>\nTitle: ${t.title ?? '(none)'}\nGoal: ${t.goal ?? '(none)'}\nTask: ${t.task ?? '(none)'}\nGuardrails: ${t.guardrails ?? '(none)'}\nDone: ${t.doneWhen ?? '(none)'}\n${lines.length === 0 ? '(no items)' : lines.join('\n')}\n</tracker>`,
     ...(span === 'agent'
       ? [
           'This is one of Claude\'s helper agents at work: the person\'s turns below are the task Claude gave it, and Claude\'s turns are the agent\'s own. Track what the agent committed to, asked, decided and finished; owner "Claude" means the agent. Its suggested next steps and recommendations ("Next: …", "I recommend …", "you should …") count as action items too, with no owner unless it names one.',
@@ -234,6 +251,10 @@ export function parseChanges(reply: string): Changes | undefined {
   const goal = text(body.goal, MAX_TEXT)
   if (title !== undefined) changes.title = title
   if (goal !== undefined) changes.goal = goal
+  for (const part of BRIEF) {
+    const words = text(body[part], BRIEF_MAX[part])
+    if (words !== undefined) changes[part] = words
+  }
 
   return changes
 }
@@ -320,12 +341,18 @@ export function applyChanges(t: Tracker, changes: Changes, today: string): Track
     sidequests.push(item)
   }
 
-  // A title or goal is filled in once, where there is none: the person's own,
-  // or one already found, stands.
+  // A title, goal or part of the brief is filled in once, where there is
+  // none: the person's own, or one already found, stands. Whatever else the
+  // tracker holds (helper agents, what was asked) carries over.
+  const framing = (['title', 'goal', ...BRIEF] as const).flatMap(field => {
+    const value = t[field] ?? changes[field]
+
+    return value === undefined ? [] : [[field, value] as const]
+  })
+
   return {
-    ...(t.side === undefined ? {} : { side: t.side }),
-    ...(t.title ?? changes.title) === undefined ? {} : { title: t.title ?? changes.title },
-    ...(t.goal ?? changes.goal) === undefined ? {} : { goal: t.goal ?? changes.goal },
+    ...t,
+    ...Object.fromEntries(framing),
     actions,
     questions,
     decisions,

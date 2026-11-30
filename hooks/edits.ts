@@ -1,4 +1,5 @@
-import type { ActionItem, Decision, Entry, Kind, Question, Sidequest, Tracker } from '../types'
+import type { ActionItem, Decision, Entry, Framing, Kind, Question, Sidequest, Tracker } from '../types'
+import { BRIEF_MAX } from './brief'
 import { nextId } from './updater'
 
 // The person's click on an action item's checkbox: a finished item opens
@@ -136,10 +137,12 @@ export function toggleSide(t: Tracker, agent: string, id: string, today: string)
   return onSide(t, agent, '', side => toggle(side, id, today))
 }
 
-// The person sets the conversation's title or goal; the updater only ever
-// fills one in where there is none.
-export function frame(t: Tracker, field: 'title' | 'goal', text: string): Tracker {
-  const clean = text.trim().replace(/\s+/g, ' ').slice(0, field === 'title' ? 60 : 120)
+const FRAME_MAX: Record<Framing, number> = { title: 60, goal: 120, ...BRIEF_MAX }
+
+// The person sets the conversation's title, goal or a part of its brief; the
+// updater only ever fills one in where there is none.
+export function frame(t: Tracker, field: Framing, text: string): Tracker {
+  const clean = text.trim().replace(/\s+/g, ' ').slice(0, FRAME_MAX[field])
   if (clean === '') {
     const { [field]: _, ...rest } = t
 

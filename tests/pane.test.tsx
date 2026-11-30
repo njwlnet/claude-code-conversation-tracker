@@ -6,7 +6,8 @@ import type { Tracker } from '../types'
 import { add, dismiss, edit, restore } from '../hooks/edits'
 import { editLine, parseEntry } from '../hooks/entry'
 import { decode, encode } from '../hooks/saved'
-import { applyChanges, buildPrompt, earlierStretches, parseChanges } from '../hooks/updater'
+import { ASK_MARK, askNote, POSTMORTEM_MARK, unasked } from '../hooks/brief'
+import { applyChanges, buildPrompt, earlierStretches, isPostmortemTurn, latestExchange, parseChanges } from '../hooks/updater'
 
 const PANE = {
   plugin: 'conversation-tracker',
@@ -27,6 +28,7 @@ const BAND = {
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 10,
     bodyColumns: 80,
@@ -128,7 +130,7 @@ test('the pane shows the summary and the three sections, on every surface', asyn
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
 
-    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 done · 3 decisions')
+    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions')
     expect(await ui.find({ type: 'Text', text: 'Action items' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'Open questions' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'Decisions' })).toBeDefined()
@@ -151,8 +153,10 @@ test('the pane shows the summary and the three sections, on every surface', asyn
 test('a conversation starts with an empty tracker', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 done · 0 decisions')
+  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
   expect(await ui.findAll({ type: 'Text', text: 'None yet.' })).toHaveLength(3)
+  // Nothing to report yet, so no Post-mortem section.
+  expect(await ui.find({ key: 'postmortem' })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -161,7 +165,7 @@ test('a value an earlier version stored is declined', async ($, on) => {
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 done · 0 decisions')
+  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
   await ui.unmount()
 })
 
@@ -237,7 +241,7 @@ test('after a reply, the updater adds what the exchange settled', async ($, on) 
   expect(prompts[0]).not.toContain('Earlier prompt')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('2 open · 0 done · 1 decision')
+  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('2 open · 0 completed · 1 decision')
   expect((await ui.find({ type: 'Text', text: /^Send revised proposal/ }))?.text).toBe(
     'Send revised proposal to client (owner: Claude, due: Nov 6)',
   )
@@ -254,7 +258,7 @@ test('a reply the updater cannot read changes nothing and says so', async ($, on
   await endTurn($, on, saved, 'Sorry, I am not sure.')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 done · 0 decisions')
+  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
   expect((await ui.find({ type: 'Text', text: /^Couldn't read/ }))?.text).toBe(
     "Couldn't read the update. It will try again after the next reply.",
   )
@@ -319,7 +323,7 @@ test('the updater ticks off finished items and resolves answered questions', asy
   expect(prompts[0]).toContain('- action a2 [open, locked] Write release notes')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 3 done · 0 decisions')
+  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 3 completed · 0 decisions')
   expect((await ui.find({ type: 'Text', text: /^Draft the FAQ/ }))?.text).toBe('Draft the FAQ (done Oct 31, you finished it)')
   expect((await ui.find({ type: 'Text', text: /^Who owns/ }))?.text).toBe(
     'Who owns the launch email? (done Oct 31, Dana owns it)',
@@ -502,7 +506,7 @@ test('a sidequest the updater suggests gets its own section, which shows only wh
   )
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 done · 3 decisions · 1 sidequest')
+    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions · 1 sidequest')
     expect(await ui.find({ type: 'Text', text: 'Sidequests' })).toBeDefined()
     expect((await ui.find({ type: 'Text', text: /^Set up a status page/ }))?.text).toBe(
       'Set up a status page (helps support during launch)',
@@ -565,7 +569,7 @@ test('the updater adds at most one sidequest a reply, none repeating an action i
 function aCommand(on: On, saved: Map<string, unknown>, reply: string) {
   const prompts: string[] = []
   seat(on, saved)
-  mock.clock(on, { now: new Date(2026, 9, 31, 12).getTime() })
+  const clock = mock.clock(on, { now: new Date(2026, 9, 31, 12).getTime() })
   on('model.complete', ($, e) => {
     prompts.push(e.prompt)
 
@@ -575,6 +579,7 @@ function aCommand(on: On, saved: Map<string, unknown>, reply: string) {
 
   return {
     prompts,
+    clock,
     run: ($: Engine, args: string) =>
       $.command.run({ command: 'tracker', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } }),
   }
@@ -655,7 +660,7 @@ test("an item's ✕ moves it to a collapsed Dismissed group, where Restore bring
 
   const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // Out of its list and the counts; under a closed Dismissed group.
-  expect((await after.find({ type: 'Text', text: /open ·/ }))?.text).toBe('4 open · 3 done · 3 decisions')
+  expect((await after.find({ type: 'Text', text: /open ·/ }))?.text).toBe('4 open · 3 completed · 3 decisions')
   expect(await after.find({ type: 'Text', text: 'Does the free tier need a seat limit?' })).toBeUndefined()
   expect((await after.find({ key: 'dismissed' }))?.text).toBe('▸ Dismissed (1)')
   await after.press({ key: 'dismissed' })
@@ -852,7 +857,8 @@ test("a helper agent's turn fills its own tracker, titled with its task, and lea
     }
   })
   on('agent.list', () => ({
-    value: [{ id: 'agent-1', description: 'Review the auth code', type: 'general-purpose', status: 'completed' }],
+    // Only the fields the mod reads; the engine's AgentInfo carries more.
+    value: [{ id: 'agent-1', description: 'Review the auth code', type: 'general-purpose', status: 'completed' }] as never,
   }))
   on('model.complete', ($, e) => {
     prompts.push(e.prompt)
@@ -925,7 +931,7 @@ test("each helper agent's tracker is a closed line under Helper agents that open
   expect((await closed.find({ key: 'side:agent-1' }))?.text).toBe('▸ Review the auth code (2 open)')
   // An agent with nothing tracked isn't listed; the main counts leave agents out.
   expect(await closed.find({ key: 'side:agent-2' })).toBeUndefined()
-  expect((await closed.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 done · 3 decisions')
+  expect((await closed.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions')
   expect(await closed.find({ type: 'Text', text: /^Fix the token check/ })).toBeUndefined()
   await closed.press({ key: 'side:agent-1' })
   expect(saved.get('openSides')).toEqual(['agent-1'])
@@ -941,14 +947,14 @@ test("each helper agent's tracker is a closed line under Helper agents that open
   await open.unmount()
 })
 
-test("each section's Done line folds its finished items away and shows them again", async ($, on) => {
+test("each section's Completed line folds its finished items away and shows them again", async ($, on) => {
   const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
   seat(on, saved)
 
   const shown = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await shown.find({ key: 'done:action' }))?.text).toBe('▾ Done (2)')
-  expect((await shown.find({ key: 'done:question' }))?.text).toBe('▾ Done (1)')
-  // No Done line where nothing can be finished, or nothing is.
+  expect((await shown.find({ key: 'done:action' }))?.text).toBe('▾ Completed (2)')
+  expect((await shown.find({ key: 'done:question' }))?.text).toBe('▾ Completed (1)')
+  // No Completed line where nothing can be finished, or nothing is.
   expect(await shown.find({ key: 'done:decision' })).toBeUndefined()
   expect(await shown.find({ type: 'Text', text: /^Draft pricing page copy/ })).toBeDefined()
   await shown.press({ key: 'done:action' })
@@ -956,7 +962,7 @@ test("each section's Done line folds its finished items away and shows them agai
   await shown.unmount()
 
   const folded = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await folded.find({ key: 'done:action' }))?.text).toBe('▸ Done (2)')
+  expect((await folded.find({ key: 'done:action' }))?.text).toBe('▸ Completed (2)')
   expect(await folded.find({ type: 'Text', text: /^Draft pricing page copy/ })).toBeUndefined()
   // Open items stay; the other sections keep theirs shown.
   expect(await folded.find({ type: 'Text', text: /^Send revised proposal/ })).toBeDefined()
@@ -1018,10 +1024,13 @@ test('where no pane can draw (a cloud session), /tracker answers with the tracke
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'no-surface' } }))
 
   const said = (await command.run($, '')).text ?? ''
-  expect(said.split('\n').slice(0, 6)).toEqual([
+  expect(said.split('\n').slice(0, 9)).toEqual([
     'Pricing launch',
     'Goal: Launch paid plans.',
-    '5 open · 3 done · 3 decisions',
+    'Task: not set yet',
+    'Guardrails: not set yet',
+    'Done: not set yet',
+    '5 open · 3 completed · 3 decisions',
     '',
     'Action items',
     '☐ Send revised proposal to client (owner: me, due: Nov 7) [a1]',
@@ -1090,7 +1099,7 @@ test('once the pane is closed the band offers it back, on every surface', async 
     const ui = await $.ui.mount({ ...BAND, surface })
 
     expect(await ui.find({ key: 'show' })).toBeDefined()
-    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 done · 3 decisions')
+    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions')
     await ui.press({ key: 'show' })
     expect(saved.get('isClosed')).toBe(false)
     // This stand-in state redraws nobody on a write, as the band that drew
@@ -1099,4 +1108,195 @@ test('once the pane is closed the band offers it back, on every surface', async 
     await ui.unmount()
   }
   expect(opened).toEqual(['tracker', 'tracker', 'tracker', 'tracker'])
+})
+
+// Lets work a hook started without waiting for it (a queued update, a
+// message sent once the session is idle) run before a test looks.
+async function flush(): Promise<void> {
+  for (let i = 0; i < 50; i += 1) await Promise.resolve()
+}
+
+test('the brief sits under the goal, set by /tracker task, guardrails and done', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(on, saved, '{}')
+  const fills = messageBox(on, '', true)
+
+  const before = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await before.find({ type: 'Text', text: /^Task:/ }))?.text).toBe('Task: not set yet')
+  expect((await before.find({ type: 'Text', text: /^Guardrails:/ }))?.text).toBe('Guardrails: not set yet')
+  expect((await before.find({ type: 'Text', text: /^Done:/ }))?.text).toBe('Done: not set yet')
+  await before.press({ key: 'set:doneWhen' })
+  expect(fills).toEqual([{ text: '/tracker done ', mode: 'replace' }])
+  await before.unmount()
+
+  expect((await command.run($, 'task Launch paid plans')).text).toBe('Set the task: Launch paid plans')
+  expect((await command.run($, 'guardrails No new dependencies; keep monthly billing')).text).toBe(
+    'Set the guardrails: No new dependencies; keep monthly billing',
+  )
+  expect((await command.run($, 'done The pricing page is live')).text).toBe(
+    'Set the definition of done: The pricing page is live',
+  )
+  // An item id after "done" reads like ticking it: the reply says how.
+  expect((await command.run($, 'done a3')).text).toMatch(/^To tick a3 off, click its box/)
+  expect(trackerIn(saved)).toMatchObject({
+    task: 'Launch paid plans',
+    guardrails: 'No new dependencies; keep monthly billing',
+    doneWhen: 'The pricing page is live',
+  })
+
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await after.find({ type: 'Text', text: /^Done:/ }))?.text).toBe('Done: The pricing page is live')
+  await after.press({ key: 'set:task' })
+  expect(fills.at(-1)).toEqual({ text: '/tracker task Launch paid plans', mode: 'replace' })
+  await after.unmount()
+
+  expect((await command.run($, 'done')).text).toBe('Cleared the definition of done.')
+  expect(trackerIn(saved).doneWhen).toBeUndefined()
+})
+
+test('the updater fills in the brief once, and a merge keeps what was asked', () => {
+  const changes = parseChanges(
+    '{"task":"Launch paid plans","guardrails":"No new dependencies","doneWhen":"The pricing page is live"}',
+  )
+  if (changes === undefined) return
+  const filled = applyChanges({ ...SAMPLE, asked: ['guardrails'] }, changes, '2026-10-31')
+  expect(filled).toMatchObject({
+    task: 'Launch paid plans',
+    guardrails: 'No new dependencies',
+    doneWhen: 'The pricing page is live',
+    asked: ['guardrails'],
+  })
+
+  const again = parseChanges('{"task":"Something else","guardrails":"Another","doneWhen":"Other"}')
+  if (again === undefined) return
+  expect(applyChanges(filled, again, '2026-10-31')).toMatchObject({
+    task: 'Launch paid plans',
+    guardrails: 'No new dependencies',
+    doneWhen: 'The pricing page is live',
+  })
+  expect(buildPrompt(filled, '<person>hi</person>', 0)).toContain(
+    'Task: Launch paid plans\nGuardrails: No new dependencies\nDone: The pricing page is live',
+  )
+})
+
+test("the person's message carries a note asking Claude for the missing parts of the brief, once", async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, task: 'Launch paid plans' })]])
+  seat(on, saved)
+  const seen: { text: string; context?: readonly string[] }[] = []
+  on('prompt.submit', ($, e) => {
+    seen.push({ text: e.text, ...(e.context === undefined ? {} : { context: e.context }) })
+
+    return { text: e.text }
+  })
+
+  await $.prompt.submit({ text: 'Can you draft the pricing page?', wait: false, origin: { kind: 'composer' } })
+  expect(seen[0]?.text).toBe('Can you draft the pricing page?')
+  expect(seen[0]?.context).toHaveLength(1)
+  const note = seen[0]?.context?.[0] ?? ''
+  expect(note.startsWith(ASK_MARK)).toBe(true)
+  expect(note).toContain('no Guardrails and Done on record yet')
+  expect(note).not.toContain('Task (')
+  expect(trackerIn(saved).asked).toEqual(['guardrails', 'doneWhen'])
+
+  // Asked once: the next message carries no note.
+  await $.prompt.submit({ text: 'No new dependencies.', wait: false, origin: { kind: 'composer' } })
+  expect(seen[1]).toEqual({ text: 'No new dependencies.' })
+
+  expect(unasked({ ...SAMPLE, task: 'a', guardrails: 'b', doneWhen: 'c' })).toEqual([])
+  expect(unasked({ ...SAMPLE, asked: ['task'] })).toEqual(['guardrails', 'doneWhen'])
+})
+
+test("a scheduled run, a background task or a command gets no note; an SDK host's message does", async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  seat(on, saved)
+  const contexts: unknown[] = []
+  on('prompt.submit', ($, e) => {
+    contexts.push(e.context)
+
+    return { text: e.text }
+  })
+
+  await $.prompt.submit({ text: 'Run the daily check-in', wait: false, origin: { kind: 'scheduled-trigger' } })
+  await $.prompt.submit({ text: 'A background task finished', wait: false, origin: { kind: 'task-notification' } })
+  await $.prompt.submit({ text: '/tracker show', command: { name: 'tracker', args: 'show' }, wait: false, origin: { kind: 'composer' } })
+  expect(contexts).toEqual([undefined, undefined, undefined])
+  expect(trackerIn(saved).asked).toBeUndefined()
+
+  // An SDK host's message passes: the desktop app may send the person's typing that way.
+  await $.prompt.submit({ text: 'Draft the FAQ', wait: false, origin: { kind: 'sdk' } })
+  expect(contexts).toHaveLength(4)
+  expect(String((contexts[3] as string[] | undefined)?.[0])).toContain(ASK_MARK)
+})
+
+test("the updater reads the person's words without the note", () => {
+  const said = (role: 'user' | 'assistant', text: string) => ({ role, text, toolUses: [] })
+  const exchange = latestExchange([said('user', `Draft the FAQ.\n\n${askNote(['guardrails'])}`), said('assistant', 'On it.')], 'On it.')
+  expect(exchange).toContain('Draft the FAQ.')
+  expect(exchange).not.toContain(ASK_MARK)
+})
+
+test('the Post-mortem button sends Claude the tracker and asks for a report page', async ($, on) => {
+  const t: Tracker = {
+    ...SAMPLE,
+    title: 'Pricing launch',
+    task: 'Launch paid plans',
+    asked: ['guardrails'],
+    actions: [...SAMPLE.actions, { id: 'a6', text: 'Something set aside', status: 'open', dismissed: true }],
+  }
+  const saved = new Map<string, unknown>([['tracker', stored(t)]])
+  const command = aCommand(on, saved, '{}')
+  const sent: string[] = []
+  on('prompt.submit', ($, e) => {
+    sent.push(e.text)
+
+    return { text: e.text }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'Post-mortem' })).toBeDefined()
+  await ui.press({ key: 'postmortem' })
+  await ui.unmount()
+  // It's sent on a timer, once the press has returned.
+  await command.clock.settle()
+
+  expect(sent).toHaveLength(1)
+  const request = sent[0] ?? ''
+  expect(request.startsWith(POSTMORTEM_MARK)).toBe(true)
+  expect(request).toContain('Done (doneWhen)')
+  expect(request).toContain('/home/test/.claude/conversation-tracker/conv-1-postmortem.html')
+  expect(request).toContain('"title": "Pricing launch"')
+  expect(request).toContain('"task": "Launch paid plans"')
+  // Dismissed items and the mod's own bookkeeping stay out of the report.
+  expect(request).not.toContain('Something set aside')
+  expect(request).not.toContain('"asked"')
+  expect(saved.get('note')).toBe('Asked Claude for the post-mortem. Its reply will link the page.')
+
+  // /tracker postmortem does the same, for where there is no pane.
+  expect((await command.run($, 'postmortem')).text).toBe('Asked Claude for the post-mortem. Its reply will link the page.')
+  await command.clock.settle()
+  expect(sent).toHaveLength(2)
+  expect(saved.get('note')).toBe('Asked Claude for the post-mortem. Its reply will link the page.')
+})
+
+test("the post-mortem's own exchange adds nothing to the tracker", async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  seat(on, saved)
+  const messages = [
+    { role: 'user' as const, text: `${POSTMORTEM_MARK}\n\nWrite a post-mortem of this conversation as a web page.`, toolUses: [] },
+    { role: 'assistant' as const, text: 'Here is the page, with two open questions left.', toolUses: [] },
+  ]
+  const prompts: string[] = []
+  on('session.messages', () => ({ value: messages }))
+  on('model.complete', ($, e) => {
+    prompts.push(e.prompt)
+
+    return { value: { isAnswered: true, text: '{"actions":[{"text":"Publish the post-mortem"}]}', usage: USAGE } }
+  })
+  on('turn.complete', ($, e) => ({ text: e.answer }))
+
+  expect(isPostmortemTurn(messages)).toBe(true)
+  await $.turn.complete({ answer: 'Here is the page.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await flush()
+  expect(prompts).toEqual([])
+  expect(trackerIn(saved)).toEqual(SAMPLE)
 })

@@ -1,11 +1,21 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { ActionItem, Decision, Entry, Kind, Question, Side, Sidequest, Tracker } from '../types'
+import type { ActionItem, Decision, Entry, Framing, Kind, Question, Side, Sidequest, Tracker } from '../types'
+import { askNote, BRIEF, BRIEF_LABEL, markAsked, postmortemRequest, unasked } from './brief'
 import { add, dismiss, edit, find, frame, onSide, restore, toggle, toggleSide } from './edits'
 import { editLine, ENTRY_SYSTEM, entryPrompt, parseEntry } from './entry'
 import { decode, encode, savedPath } from './saved'
-import { applyChanges, buildPrompt, earlierStretches, isoDay, latestExchange, parseChanges, SYSTEM } from './updater'
+import {
+  applyChanges,
+  buildPrompt,
+  earlierStretches,
+  isoDay,
+  isPostmortemTurn,
+  latestExchange,
+  parseChanges,
+  SYSTEM,
+} from './updater'
 
 const PANE = 'tracker'
 const TITLE = 'Tracker'
@@ -65,7 +75,7 @@ function summary(t: Tracker): string {
   const sidequests = kept(t.sidequests ?? []).filter(item => item.status === 'open').length
   const extra = sidequests === 0 ? '' : ` · ${sidequests} ${sidequests === 1 ? 'sidequest' : 'sidequests'}`
 
-  return `${open} open · ${done} done · ${decisions} ${decisions === 1 ? 'decision' : 'decisions'}${extra}`
+  return `${open} open · ${done} completed · ${decisions} ${decisions === 1 ? 'decision' : 'decisions'}${extra}`
 }
 
 // The tracker as plain text, for where no pane can draw it (a cloud session)
@@ -83,6 +93,7 @@ function asText(t: Tracker): string {
   return [
     t.title ?? 'Untitled conversation',
     `Goal: ${t.goal ?? 'not clear yet'}`,
+    ...BRIEF.map(part => `${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`),
     summary(t),
     ...section(
       'Action items',
@@ -284,10 +295,55 @@ async function flashStatus($: EngineInterface, text: string, ms: number): Promis
   })
 }
 
+// The Post-mortem button, or /tracker postmortem: sends Claude the tracker,
+// asking for a report page. The engine refuses a message sent from inside a
+// command (it would wait for itself), so it goes on a timer, after the hook
+// returns; a failure says so on the status line.
+async function requestPostmortem($: EngineInterface): Promise<void> {
+  const t = await read($, tracker)
+  const page = (await trackerFile($, await $.session.id())).replace(/\.json$/, '-postmortem.html')
+  const text = postmortemRequest(t, page)
+  $.clock.after(0, () => {
+    $.prompt
+      .submit({ text })
+      .catch(async (error: unknown) => {
+        const why = (error instanceof Error ? error.message : String(error)).slice(0, 80)
+        await flashStatus($, `Couldn't ask Claude for the post-mortem (${why}).`, 15_000)
+      })
+      .catch(() => undefined)
+  })
+  await flashStatus($, 'Asked Claude for the post-mortem. Its reply will link the page.', 15_000)
+}
+
+// The word after /tracker that sets each field at the top, and how a reply
+// names it.
+const FRAME_WORD: Record<Framing, string> = { title: 'title', goal: 'goal', task: 'task', guardrails: 'guardrails', doneWhen: 'done' }
+const FRAME_NAME: Record<Framing, string> = {
+  title: 'title',
+  goal: 'goal',
+  task: 'task',
+  guardrails: 'guardrails',
+  doneWhen: 'definition of done',
+}
+
+// Where a prompt comes from when it isn't the person's own message.
+const NOT_THE_PERSON = new Set<string>([
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'channel',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'plugin',
+])
+
 // The person's own changes, typed in the message box as a /tracker command.
 const ADD = /^add\s+(?:(action|question|decision|sidequest)s?\s*:\s*)?([\s\S]*)$/i
 const EDIT = /^edit\s+([aqds]\d+)\s*([\s\S]*)$/i
-const FRAME = /^(title|goal)\b\s*([\s\S]*)$/i
+const FRAME = /^(title|goal|task|guardrails|done)\b\s*([\s\S]*)$/i
 const SET_ASIDE = /^(dismiss|restore)\s+([aqds]\d+)\s*$/i
 const SECTION: Record<Kind, string> = {
   action: 'Action items',
@@ -296,7 +352,7 @@ const SECTION: Record<Kind, string> = {
   sidequest: 'Sidequests',
 }
 const USAGE =
-  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, or /tracker title <words> and /tracker goal <words>. Type each on its own.'
+  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, or /tracker postmortem. Type each on its own.'
 
 // Reads what the person typed into an item's fields (owner, due date, reason)
 // with the same model as the updater; the words as typed if that fails.
@@ -444,6 +500,11 @@ async function runSideUpdater($: EngineInterface, agent: string, exchange: strin
   await changeTracker($, t => onSide(t ?? EMPTY, agent, title, side => applyChanges(side, changes, isoDay(now))))
 }
 
+// Nothing to report yet: no title and no items.
+function isEmpty(t: Tracker): boolean {
+  return t.title === undefined && t.actions.length + t.questions.length + t.decisions.length + (t.sidequests ?? []).length === 0
+}
+
 function newlyFinished(before: Tracker, after: Tracker): string[] {
   const all = (t: Tracker) => [...t.actions, ...t.questions, ...(t.sidequests ?? [])]
   const wasOpen = new Set(all(before).filter(item => item.status === 'open').map(item => item.id))
@@ -455,24 +516,38 @@ export const register: Register = on => {
   // One update at a time, in the order the replies came.
   let queue: Promise<void> = Promise.resolve()
 
-  // The person's next message, where a reply waits above the box: it opens
-  // with the question, so the exchange (and the updater) see what it answers.
+  // A message the person sends. Not a command, and not one that comes from
+  // somewhere else: a scheduled run, a background task, another session, a
+  // relay or a plugin. The rest pass, as which kind a surface stamps on the
+  // person's typing differs (the desktop app may drive the session as an SDK
+  // host, so its messages can arrive as `sdk`).
   on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined || e.isMeta === true || NOT_THE_PERSON.has(e.origin.kind)) return next(e)
+
+    // Where a reply waits above the box, the message opens with the question,
+    // so the exchange (and the updater) see what it answers.
+    let text = e.text
     const id = await read($, replyingTo)
-
-    if (id === null || e.command !== undefined || e.isMeta === true || e.origin.kind === 'task-notification') {
-      return next(e)
+    if (id !== null) {
+      const question = (await read($, tracker)).questions.find(item => item.id === id)
+      await setReplyingTo($, null)
+      if (question !== undefined) text = replyPrefix(question) + e.text.replace(REPLY, '')
     }
-    const question = (await read($, tracker)).questions.find(item => item.id === id)
-    await setReplyingTo($, null)
 
-    return question === undefined ? next(e) : next({ ...e, text: replyPrefix(question) + e.text.replace(REPLY, '') })
+    // Where the brief lacks a part Claude hasn't asked about, the message
+    // carries a note, unseen by the person, asking Claude to find out. Once.
+    const parts = unasked(await read($, tracker))
+    if (parts.length === 0) return next(text === e.text ? e : { ...e, text })
+    await changeTracker($, now => markAsked(now ?? EMPTY, parts))
+
+    return next({ ...e, text, context: [...(e.context ?? []), askNote(parts)] })
   })
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && e.reason === 'answer') {
       const messages = await $.session.messages()
-      const exchange = 'deny' in messages ? undefined : latestExchange(messages, e.answer)
+      // The post-mortem's own exchange adds nothing.
+      const exchange = 'deny' in messages || isPostmortemTurn(messages) ? undefined : latestExchange(messages, e.answer)
 
       if (exchange !== undefined) {
         queue = queue
@@ -544,11 +619,17 @@ export const register: Register = on => {
     }
 
     if (framing !== null) {
-      const field = (framing[1]?.toLowerCase() ?? 'title') as 'title' | 'goal'
+      const word = framing[1]?.toLowerCase() ?? 'title'
+      const field = (Object.keys(FRAME_WORD) as Framing[]).find(one => FRAME_WORD[one] === word) ?? 'title'
       const words = framing[2] ?? ''
+      // "/tracker done a3" reads like ticking a3 off, which a click does.
+      if (field === 'doneWhen' && /^[aqds]\d+$/i.test(words.trim())) {
+        return { text: `To tick ${words.trim()} off, click its box. /tracker done <words> sets what finished looks like.` }
+      }
       await changeTracker($, now => frame(now ?? EMPTY, field, words))
+      const name = FRAME_NAME[field]
 
-      return { text: words.trim() === '' ? `Cleared the ${field}.` : `Set the ${field}: ${words.trim()}` }
+      return { text: words.trim() === '' ? `Cleared the ${name}.` : `Set the ${name}: ${words.trim()}` }
     }
 
     if (adding !== null) {
@@ -579,6 +660,11 @@ export const register: Register = on => {
       return { text: `Updated ${SECTION[found.kind].toLowerCase()}: ${editLine(found.kind, entry)}` }
     }
     if (/^show$/i.test(typed)) return { text: asText(await read($, tracker)) }
+    if (/^post-?mortem$/i.test(typed)) {
+      await requestPostmortem($)
+
+      return { text: 'Asked Claude for the post-mortem. Its reply will link the page.' }
+    }
     if (/^scan$/i.test(typed)) {
       // Behind any update under way; the reply waits for the scan to finish.
       let said = ''
@@ -762,8 +848,8 @@ export const register: Register = on => {
     const isDismissedShown = await read($, showDismissed)
     const foldedDone = await read($, hiddenDone)
 
-    // A section's rows: its open items, then, when any are finished, a Done
-    // line that folds those away or shows them again.
+    // A section's rows: its open items, then, when any are finished, a
+    // Completed line that folds those away or shows them again.
     const sectionRows = <T extends { id: string; status: string }>(kind: Kind, items: T[], draw: (item: T) => RenderChildren) => {
       const open = items.filter(item => item.status === 'open')
       const finished = items.filter(item => item.status !== 'open')
@@ -776,7 +862,7 @@ export const register: Register = on => {
           : [
               <Button
                 key={`done:${kind}`}
-                label={`${isFolded ? '▸' : '▾'} Done (${finished.length})`}
+                label={`${isFolded ? '▸' : '▾'} Completed (${finished.length})`}
                 plain
                 dimColor
                 onPress={() =>
@@ -855,9 +941,9 @@ export const register: Register = on => {
       )
     }
 
-    // The title and goal at the top, each with an ✎ shown while the pointer is
-    // over it that puts its /tracker command in the message box.
-    const framing = (field: 'title' | 'goal', body: RenderChildren, current: string | undefined) => (
+    // The title, goal and brief at the top, each with an ✎ shown while the
+    // pointer is over it that puts its /tracker command in the message box.
+    const framing = (field: Framing, body: RenderChildren, current: string | undefined) => (
       <Box key={`frame:${field}`} flexDirection="row" gap={1}>
         <Box flexShrink={1}>{body}</Box>
         <Box width={2} flexShrink={0}>
@@ -867,7 +953,7 @@ export const register: Register = on => {
               label="✎"
               plain
               dimColor
-              onPress={() => startCommand($, `/tracker ${field} ${current ?? ''}`)}
+              onPress={() => startCommand($, `/tracker ${FRAME_WORD[field]} ${current ?? ''}`)}
             />
           </Box>
         </Box>
@@ -895,6 +981,15 @@ export const register: Register = on => {
             <Text bold>Goal:</Text> {t.goal ?? 'not clear yet'}
           </Text>,
           t.goal,
+        )}
+        {BRIEF.map(part =>
+          framing(
+            part,
+            <Text dimColor>
+              <Text bold>{BRIEF_LABEL[part]}:</Text> {t[part] ?? 'not set yet'}
+            </Text>,
+            t[part],
+          ),
         )}
         <Box marginTop={1}>
           <Text>{summary(t)}</Text>
@@ -968,6 +1063,15 @@ export const register: Register = on => {
                   </Box>
                 ))
               : null}
+          </Box>
+        )}
+        {isEmpty(t) ? null : (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Post-mortem</Text>
+            <Text dimColor>A report page of the brief, what got done, and what's left.</Text>
+            <Box marginTop={1}>
+              <Button key="postmortem" label="Write post-mortem" onPress={() => requestPostmortem($)} />
+            </Box>
           </Box>
         )}
       </Box>

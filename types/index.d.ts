@@ -52,11 +52,25 @@ export type Kind = 'action' | 'question' | 'decision' | 'sidequest'
 export type Entry = { text: string; owner?: string; due?: string; reason?: string; why?: string }
 
 
+// The brief's three parts after the goal: what the person wants done, the
+// limits to work within, and how both sides will know it's finished (shown
+// as "Done"). Filled in once, like the title and goal.
+export type Brief = 'task' | 'guardrails' | 'doneWhen'
+
+// The fields at the top of the pane, each set by `/tracker <word>`.
+export type Framing = 'title' | 'goal' | Brief
+
 export type Tracker = {
   // What the conversation is about, and what the person wants from it: filled
   // in by the updater once clear, or set by the person; absent until then.
   title?: string
   goal?: string
+  task?: string
+  guardrails?: string
+  doneWhen?: string
+  // The brief's parts Claude has already been asked to find out: each is
+  // asked for once in a conversation, never again.
+  asked?: Brief[]
   actions: ActionItem[]
   questions: Question[]
   decisions: Decision[]

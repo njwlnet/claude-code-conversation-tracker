@@ -1,0 +1,100 @@
+import type { Brief, Tracker } from '../types'
+
+// The brief after the goal: Task, Guardrails, Done. When a part is missing,
+// the person's next message carries a note Claude reads (they never see it)
+// asking it to find out; each part is asked for once in a conversation.
+
+export const BRIEF: readonly Brief[] = ['task', 'guardrails', 'doneWhen']
+
+export const BRIEF_LABEL: Record<Brief, string> = { task: 'Task', guardrails: 'Guardrails', doneWhen: 'Done' }
+
+// How long each part may be, as the person or the updater sets it.
+export const BRIEF_MAX: Record<Brief, number> = { task: 160, guardrails: 200, doneWhen: 160 }
+
+// Opens the note, so the updater can cut it out of the person's words.
+export const ASK_MARK = 'From the conversation tracker:'
+
+// The parts the tracker has no words for and Claude hasn't been asked about.
+export function unasked(t: Tracker): Brief[] {
+  const asked = t.asked ?? []
+
+  return BRIEF.filter(part => (t[part] ?? '') === '' && !asked.includes(part))
+}
+
+function listed(parts: readonly string[]): string {
+  if (parts.length <= 1) return parts.join('')
+
+  return `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
+}
+
+const MEANING: Record<Brief, string> = {
+  task: 'Task (what they want done)',
+  guardrails: 'Guardrails (the limits to work within: what not to touch, change, spend or risk)',
+  doneWhen: 'Done (how you will both know the work is finished)',
+}
+
+export function askNote(parts: readonly Brief[]): string {
+  return [
+    `${ASK_MARK} this conversation has no ${listed(parts.map(part => BRIEF_LABEL[part]))} on record yet.`,
+    `If this message and the conversation so far don't already make ${parts.length === 1 ? 'it' : 'them'} clear, ask the person in your reply, in one short line alongside your answer, not instead of it: ${listed(parts.map(part => MEANING[part]))}.`,
+    "Don't ask for a quick question, a chat that isn't a piece of work, or a run with no one there to answer (a scheduled or automated task). This is the only reminder.",
+  ].join(' ')
+}
+
+export function markAsked(t: Tracker, parts: readonly Brief[]): Tracker {
+  const asked = [...(t.asked ?? [])]
+  for (const part of parts) if (!asked.includes(part)) asked.push(part)
+
+  return { ...t, asked }
+}
+
+// The post-mortem: a message the Post-mortem button sends Claude, carrying
+// the tracker, asking for a report page. Its first line marks it, so the
+// updater leaves that exchange alone.
+export const POSTMORTEM_MARK = 'Post-mortem request from the conversation tracker.'
+
+// The tracker as the post-mortem reads it: dismissed items left out, and the
+// mod's own bookkeeping too.
+function forReport(t: Tracker): Tracker {
+  const kept = <T extends { dismissed?: true }>(items: T[] | undefined) => (items ?? []).filter(item => item.dismissed !== true)
+  const { asked: _, ...rest } = t
+
+  return {
+    ...rest,
+    actions: kept(t.actions),
+    questions: kept(t.questions),
+    decisions: kept(t.decisions),
+    ...(t.sidequests === undefined ? {} : { sidequests: kept(t.sidequests) }),
+    ...(t.side === undefined ? {} : { side: t.side.map(side => ({ ...side, tracker: forReport(side.tracker) })) }),
+  }
+}
+
+export function postmortemRequest(t: Tracker, fallbackPath: string): string {
+  return [
+    POSTMORTEM_MARK,
+    '',
+    'Write a post-mortem of this conversation as a web page, from the tracker below and the conversation itself. Cover, in this order:',
+    '1. The brief: Goal, Task, Guardrails and Done (doneWhen). For Done, say whether it was met (yes, partly or no) and what shows it. Say where a part was never set.',
+    '2. What was completed: finished action items and sidequests, with when and how.',
+    '3. Decisions made, with their reasons.',
+    '4. Questions raised: the ones answered, with the answer, and the ones left unresolved.',
+    '5. Still open: unfinished action items, with owners and due dates.',
+    '6. Things to consider: open sidequests, plus future side quests the conversation points to, each with why it would help.',
+    '7. Helper agents, if any: what each was asked to do and what it settled.',
+    '',
+    'Keep it plain and easy to scan. Make it interactive (filters, collapsible sections) only where that helps someone read it.',
+    `Publish it as a private Artifact if you can. Otherwise write one self-contained HTML file at ${fallbackPath}. Reply with the link or path and a two-line summary.`,
+    '',
+    '<tracker>',
+    JSON.stringify(forReport(t), null, 1),
+    '</tracker>',
+  ].join('\n')
+}
+
+// The person's words without the note this mod attached to them, where a
+// session hands the note back as part of the message.
+export function withoutNote(text: string): string {
+  const at = text.indexOf(ASK_MARK)
+
+  return at === -1 ? text : text.slice(0, at).trimEnd()
+}
