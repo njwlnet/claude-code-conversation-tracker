@@ -8,7 +8,7 @@
     {
       "name": "conversation-tracker",
       "source": "./",
-      "description": "A pane beside the chat that tracks each conversation’s title, goal, brief (task, guardrails, done), action items, open questions, decisions and sidequests, and writes a post-mortem page"
+      "description": "A pane beside the chat that tracks each conversation’s title, goal, brief (task, guardrails, done), action items, open questions, decisions and sidequests, turns guardrails into checks Claude must get your OK past, and on request has Claude write a post-mortem page"
     }
   ]
 }

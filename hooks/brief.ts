@@ -1,4 +1,5 @@
 import type { Brief, Tracker } from '../types'
+import { describe } from './rules'
 
 // The brief after the goal: Task, Guardrails, Done. When a part is missing,
 // the person's next message carries a note Claude reads (they never see it)
@@ -48,6 +49,36 @@ export function markAsked(t: Tracker, parts: readonly Brief[]): Tracker {
   return { ...t, asked }
 }
 
+// The brief as a section of Claude's system prompt, sent with every request,
+// so it outlasts the conversation's early messages being summarized away.
+// Only what's set; nothing when the brief is empty and no check is on. The
+// goal rides along with the brief but never alone, as the updater fills one
+// in for every conversation. It changes only when the brief or the checks do,
+// so it costs the prompt cache little.
+export const BRIEF_SECTION = 'conversation-tracker:brief'
+
+export function briefSection(t: Tracker): string | undefined {
+  const on = (t.rules ?? []).filter(rule => rule.isOn && rule.dismissed !== true)
+  const parts = BRIEF.filter(part => (t[part] ?? '') !== '')
+  if (parts.length === 0 && on.length === 0) return undefined
+  const line = (label: string, text: string | undefined) => (text === undefined || text === '' ? [] : [`${label}: ${text}`])
+
+  return [
+    "# This conversation's brief",
+    'The person set this brief for the conversation, in the tracker beside the chat. Their latest message still decides what to do next.',
+    ...line('Goal', t.goal),
+    ...line('Task', t.task),
+    ...line('Guardrails', t.guardrails === undefined ? undefined : `${t.guardrails} (work within these; if a step would cross one, ask the person first)`),
+    ...line('Done', t.doneWhen),
+    ...(on.length === 0
+      ? []
+      : [
+          "These guardrail checks are on: a tool call that matches one waits for the person's OK. Don't work around one, for example by making the same change through the shell.",
+          ...on.map(rule => `- ${describe(rule)} (${rule.reason})`),
+        ]),
+  ].join('\n')
+}
+
 // The post-mortem: a message the Post-mortem button sends Claude, carrying
 // the tracker, asking for a report page. Its first line marks it, so the
 // updater leaves that exchange alone.
@@ -57,10 +88,11 @@ export const POSTMORTEM_MARK = 'Post-mortem request from the conversation tracke
 // mod's own bookkeeping too.
 function forReport(t: Tracker): Tracker {
   const kept = <T extends { dismissed?: true }>(items: T[] | undefined) => (items ?? []).filter(item => item.dismissed !== true)
-  const { asked: _, ...rest } = t
+  const { asked: _, rulesFor: __, ...rest } = t
 
   return {
     ...rest,
+    ...(t.rules === undefined ? {} : { rules: kept(t.rules) }),
     actions: kept(t.actions),
     questions: kept(t.questions),
     decisions: kept(t.decisions),
@@ -74,7 +106,7 @@ export function postmortemRequest(t: Tracker, fallbackPath: string): string {
     POSTMORTEM_MARK,
     '',
     'Write a post-mortem of this conversation as a web page, from the tracker below and the conversation itself. Cover, in this order:',
-    '1. The brief: Goal, Task, Guardrails and Done (doneWhen). For Done, say whether it was met (yes, partly or no) and what shows it. Say where a part was never set.',
+    '1. The brief: Goal, Task, Guardrails and Done (doneWhen). For Done, say whether it was met (yes, partly or no) and what shows it. Say where a part was never set. List the guardrail checks (rules) that were on, and how many calls each stopped for approval (hits).',
     '2. What was completed: finished action items and sidequests, with when and how.',
     '3. Decisions made, with their reasons.',
     '4. Questions raised: the ones answered, with the answer, and the ones left unresolved.',

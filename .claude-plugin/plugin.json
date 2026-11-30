@@ -1,6 +1,6 @@
 {
   "name": "conversation-tracker",
-  "version": "0.2.0",
-  "description": "A pane beside the chat that tracks each conversation’s brief, action items, open questions and decisions, and on request has Claude write a post-mortem page",
+  "version": "0.3.1",
+  "description": "A pane beside the chat that tracks each conversation’s brief, action items, open questions and decisions, turns guardrails into checks Claude must get your OK past, and on request has Claude write a post-mortem page",
   "types": "./types/index.d.ts"
 }

@@ -30,6 +30,7 @@ export function decode(text: string): Saved | undefined {
   if (body.version !== 1 || typeof t !== 'object' || t === null) return undefined
   if (!isList(t.actions) || !isList(t.questions) || !isList(t.decisions)) return undefined
   if (t.sidequests !== undefined && !isList(t.sidequests)) return undefined
+  if (t.rules !== undefined && !isList(t.rules)) return undefined
 
   return {
     version: 1,

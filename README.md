@@ -1,12 +1,13 @@
 # Conversation Tracker for Claude Code
 
-A pane beside the chat that keeps a running record of each conversation: its title, goal and brief (task, guardrails, what done looks like), the action items, open questions, decisions and sidequests it turns up, and what got done. When the work is over, one click has Claude write it up as a post-mortem page.
+A pane beside the chat that keeps a running record of each conversation: its title, goal and brief (task, guardrails, what done looks like), the action items, open questions, decisions and sidequests it turns up, and what got done. The brief stays in front of Claude for the whole conversation, and guardrails can become checks: Claude must get your OK before it edits a file or runs a command they cover. When the work is over, one click has Claude write it up as a post-mortem page.
 
 ```
 Pricing launch
 Goal: Launch paid plans by November.
 Task: Build the pricing page and checkout.
-Guardrails: Monthly billing only; no new vendors
+Guardrails: Monthly billing only; leave the database migrations alone
+  ● Ask before editing migrations/** (leave the database migrations alone)
 Done: Checkout works end to end in Stripe test mode
 
 5 open · 3 completed · 3 decisions
@@ -50,6 +51,8 @@ Needs Claude Code 2.1.309 or later. Conversations already open pick it up after 
 
 - **Fills itself in.** After each of Claude's replies, the latest exchange and the current tracker go to Claude Sonnet, which reports what to add: action items (with owners and due dates when they're mentioned, relative dates turned into real ones), open questions, decisions with their reason, and, rarely, a sidequest (a helpful adjacent to-do nobody asked for). Nothing is ever deleted or rewritten by it.
 - **Asks for the brief.** Task (what you want done), Guardrails (the limits to work within) and Done (how you'll both know it's finished) sit under the goal. When one is missing, your next message carries a note only Claude sees, and Claude asks you for it in its reply, once per conversation. Slash commands, scheduled runs and messages from other sessions or plugins never get the note. What you answer, or say unprompted, fills it in.
+- **Keeps the brief in front of Claude.** Once any part of the brief is set, it's added to Claude's system prompt on every request, so it still applies after a long conversation's early messages are summarized away. It changes only when the brief does, so it barely touches the prompt cache.
+- **Guardrail checks.** When the guardrails are set, Claude Sonnet picks out the limits a program can check, and they show under Guardrails as suggestions: file patterns to stay away from (`migrations/**`, `*.lock`), a folder to stay inside ("only touch `src`"), and shell commands (`npm install`, `git push`). When nothing in the guardrails can be checked ("keep the tone friendly"), the pane says so. Click **○** to turn one on. While it's on, a matching file edit or shell command waits for your OK in the permission dialog, with the guardrail as the reason, whatever the permission mode, auto mode included. Where nobody can be asked (`claude -p`, for one) the call is refused. Helper agents' calls are checked too. A check covers Claude's file tools and its shell commands as you write them: it doesn't see a file changed by a script, so Claude is told not to work around one. It's a seatbelt, not a sandbox.
 - **Ticks things off.** When the conversation shows an item is done, it's crossed out with the date and a few words on who did it. A question that gets answered shows the answer.
 - **Your changes win.** Tick or untick any item. The **+** by a heading, or an item's **✎** (shown when you hover over it), puts a `/tracker` command in the message box for you to finish. What you edit stays as you set it. An item's **✕** moves it to a collapsed Dismissed group, where **Restore** brings it back.
 - **Replies.** Click a question's **?** to start a reply to it in the message box.
@@ -71,8 +74,15 @@ Needs Claude Code 2.1.309 or later. Conversations already open pick it up after 
 /tracker task <words>
 /tracker guardrails <words>
 /tracker done <words>              what finished looks like
+/tracker rule path <glob>         a check that's on: ask before editing matching files
+/tracker rule only <folder>       ask before editing any file outside that folder
+/tracker rule command <words>     ask before running matching commands (or /regex/)
+/tracker rule on <id>             also off <id>; dismiss <id> and restore <id> work too
+/tracker rules                    list the checks
 /tracker postmortem               ask Claude for the post-mortem page
 ```
+
+A path pattern matches at any depth (`migrations/**` covers `db/migrations/001.sql`); start it with `/` to tie it to the project root. `*` stays within a folder, `**` crosses folders, `{a,b}` is either. An "only" folder is a full path, `~/…` for your home folder, or a path relative to the project root. With several, an edit inside any of them is fine. It reads Claude's file tools only, not where a shell command writes. Command words match whole and in order anywhere in the command (`git push` matches `npm test && git push origin`, not `git pushed`).
 
 Send each command as its own message: pasting several at once sends them to Claude as text.
 
@@ -97,7 +107,7 @@ A tracker saved in a cloud session lives on that cloud machine, so it can be los
 
 ## What it costs, and where your data goes
 
-Each of Claude's replies costs one extra Claude Sonnet call through your own Claude Code session (your plan or API key), a few thousand tokens. So does each `/tracker add` or `/tracker edit`, and each stretch read by **Scan earlier messages**. Trackers are saved as JSON under `~/.claude/conversation-tracker/`, one file per conversation id. Nothing else is sent anywhere. A post-mortem is an ordinary turn of your conversation: Claude publishes the page as a private Artifact on your claude.ai account where the session can, or writes it as a local HTML file.
+Each of Claude's replies costs one extra Claude Sonnet call through your own Claude Code session (your plan or API key), a few thousand tokens. So does each `/tracker add` or `/tracker edit`, each stretch read by **Scan earlier messages**, and a small one each time the guardrails' words change (to suggest checks). The brief in the system prompt adds its own few lines to every request. Trackers are saved as JSON under `~/.claude/conversation-tracker/`, one file per conversation id. Nothing else is sent anywhere. A post-mortem is an ordinary turn of your conversation: Claude publishes the page as a private Artifact on your claude.ai account where the session can, or writes it as a local HTML file.
 
 ## Developing
 

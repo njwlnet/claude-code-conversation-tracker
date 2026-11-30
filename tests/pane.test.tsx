@@ -2,11 +2,12 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import type { Tracker } from '../types'
+import type { Rule, Tracker } from '../types'
 import { add, dismiss, edit, restore } from '../hooks/edits'
 import { editLine, parseEntry } from '../hooks/entry'
 import { decode, encode } from '../hooks/saved'
-import { ASK_MARK, askNote, POSTMORTEM_MARK, unasked } from '../hooks/brief'
+import { ASK_MARK, askNote, briefSection, POSTMORTEM_MARK, postmortemRequest, unasked } from '../hooks/brief'
+import { checkReason, countHit, isInside, matchCall, matchesCommand, matchesPath, proposal, rulesPrompt } from '../hooks/rules'
 import { applyChanges, buildPrompt, earlierStretches, isPostmortemTurn, latestExchange, parseChanges } from '../hooks/updater'
 
 const PANE = {
@@ -712,7 +713,10 @@ function savedFile(saved: Map<string, unknown>): Tracker | undefined {
 }
 
 test("every change is saved to this conversation's own file", async ($, on) => {
-  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const saved = new Map<string, unknown>([
+    ['tracker', stored(SAMPLE)],
+    ['loadedFor', 'conv-1'],
+  ])
   seat(on, saved)
   mock.clock(on, { now: new Date(2026, 10, 2, 9).getTime() })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -720,6 +724,18 @@ test("every change is saved to this conversation's own file", async ($, on) => {
   await ui.press({ key: 'tick:a1' })
   expect(savedFile(saved)?.actions[0]).toMatchObject({ id: 'a1', status: 'done', doneOn: '2026-11-02' })
   await ui.unmount()
+})
+
+test('an update that lands after the session ended leaves the saved file alone', async ($, on) => {
+  // The session is gone: its state reads empty and is bound to no conversation.
+  const saved = new Map<string, unknown>()
+  const kept = encode({ version: 1, conversation: 'conv-1', savedAt: 'before', isClosed: false, tracker: { ...SAMPLE, rules: [MIGRATIONS] } })
+  const turn = aTurn(on, saved, '{"actions":[{"text":"Something new"}]}')
+  disks.get(saved)?.set(SAVED_AT, kept)
+
+  await turn.end($)
+  expect(turn.prompts).toHaveLength(1)
+  expect(disks.get(saved)?.get(SAVED_AT)).toBe(kept)
 })
 
 // Starts the session as the engine does: the command registered, the pane placed.
@@ -1130,8 +1146,9 @@ test('the brief sits under the goal, set by /tracker task, guardrails and done',
   await before.unmount()
 
   expect((await command.run($, 'task Launch paid plans')).text).toBe('Set the task: Launch paid plans')
-  expect((await command.run($, 'guardrails No new dependencies; keep monthly billing')).text).toBe(
-    'Set the guardrails: No new dependencies; keep monthly billing',
+  // The model (answering {}) finds nothing to check: the reply says so.
+  expect((await command.run($, 'guardrails No new dependencies; keep monthly billing')).text).toMatch(
+    /^Set the guardrails: No new dependencies; keep monthly billing\nNo checks fit these guardrails\./,
   )
   expect((await command.run($, 'done The pricing page is live')).text).toBe(
     'Set the definition of done: The pricing page is live',
@@ -1299,4 +1316,314 @@ test("the post-mortem's own exchange adds nothing to the tracker", async ($, on)
   await flush()
   expect(prompts).toEqual([])
   expect(trackerIn(saved)).toEqual(SAMPLE)
+})
+
+const MIGRATIONS: Rule = { id: 'r1', kind: 'path', pattern: 'migrations/**', reason: "Don't touch migrations", isOn: true }
+const INSTALL: Rule = { id: 'r2', kind: 'command', pattern: 'npm install', reason: 'No new dependencies', isOn: true }
+const DOCS_OFF: Rule = { id: 'r3', kind: 'path', pattern: 'docs/**', reason: 'Leave the docs', isOn: false }
+
+test('a path check matches at any depth unless tied to the root, and covers a folder', () => {
+  const root = '/repo'
+  expect(matchesPath('migrations/**', '/repo/db/migrations/001.sql', root)).toBe(true)
+  expect(matchesPath('migrations/**', '/repo/migrations/001.sql', root)).toBe(true)
+  expect(matchesPath('migrations/**', '/repo/src/migrationsHelper.ts', root)).toBe(false)
+  expect(matchesPath('/migrations/**', '/repo/db/migrations/001.sql', root)).toBe(false)
+  expect(matchesPath('/migrations/**', '/repo/migrations/001.sql', root)).toBe(true)
+  expect(matchesPath('*.lock', '/repo/crates/a/Cargo.lock', root)).toBe(true)
+  expect(matchesPath('package.json', '/repo/apps/web/package.json', root)).toBe(true)
+  expect(matchesPath('package.json', '/repo/package.json.bak', root)).toBe(false)
+  expect(matchesPath('{package.json,*.lock}', '/repo/pnpm.lock', root)).toBe(true)
+  expect(matchesPath('{package.json,*.lock}', '/repo/package-lock.json', root)).toBe(false)
+  expect(matchesPath('.env*', '/repo/.env.local', root)).toBe(true)
+  expect(matchesPath('src/legacy', '/repo/src/legacy/old.ts', root)).toBe(true)
+  expect(matchesPath('db/*.sql', '/repo/db/sub/x.sql', root)).toBe(false)
+  expect(matchesPath('/repo/db/schema.sql', '/repo/db/schema.sql', root)).toBe(true)
+  expect(matchesPath('migrations/**', 'db/migrations/001.sql', root)).toBe(true)
+})
+
+test('a command check matches whole words in order, or a regular expression', () => {
+  expect(matchesCommand('git push', 'git push origin main')).toBe(true)
+  expect(matchesCommand('git push', 'npm test && git  push')).toBe(true)
+  expect(matchesCommand('git push', 'git pushed')).toBe(false)
+  expect(matchesCommand('git push', 'git status')).toBe(false)
+  expect(matchesCommand('npm install', 'NPM INSTALL lodash')).toBe(true)
+  expect(matchesCommand('/git push.*(-f|--force)/', 'git push -f origin')).toBe(true)
+  expect(matchesCommand('/git push.*(-f|--force)/', 'git push origin')).toBe(false)
+  // A pattern a check can't use is refused when it's made.
+  expect(proposal('command', '/(unclosed/', 'x')).toBeUndefined()
+  expect(proposal('path', '', 'x')).toBeUndefined()
+  expect(proposal('folder', 'src', 'x')).toBeUndefined()
+  expect(proposal('path', 'src/**', undefined)).toEqual({ kind: 'path', pattern: 'src/**', reason: 'your guardrails' })
+})
+
+test('only a check that is on stops a call, and only a file edit or a shell command', () => {
+  const rules = [MIGRATIONS, { ...INSTALL, isOn: false }, DOCS_OFF]
+  expect(matchCall(rules, 'Edit', { file_path: '/repo/db/migrations/1.sql' }, '/repo')?.rule.id).toBe('r1')
+  expect(matchCall(rules, 'Write', { file_path: '/repo/migrations/2.sql' }, '/repo')?.target).toBe('/repo/migrations/2.sql')
+  expect(matchCall(rules, 'Read', { file_path: '/repo/db/migrations/1.sql' }, '/repo')).toBeUndefined()
+  expect(matchCall(rules, 'Bash', { command: 'npm install left-pad' }, '/repo')).toBeUndefined()
+  expect(matchCall(rules, 'Edit', { file_path: '/repo/docs/a.md' }, '/repo')).toBeUndefined()
+  expect(matchCall([{ ...MIGRATIONS, dismissed: true }], 'Edit', { file_path: '/repo/migrations/1.sql' }, '/repo')).toBeUndefined()
+  expect(checkReason(MIGRATIONS, true)).toBe(
+    `Ask before editing migrations/**: your guardrail "Don't touch migrations" (r1). Turn it off in the tracker to stop asking.`,
+  )
+  expect(checkReason(MIGRATIONS, false)).toBe(
+    `Refused. Ask before editing migrations/**: the person's guardrail "Don't touch migrations" (r1). Nobody is here to approve it: leave this step for them and don't work around it.`,
+  )
+  expect(checkReason({ ...INSTALL, reason: 'you added it' }, true)).toBe(
+    'Ask before running npm install: a check you added (r2). Turn it off in the tracker to stop asking.',
+  )
+})
+
+test('before a call runs, a check that is on refuses it where nobody can be asked; the rest keep the engine verdict', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, rules: [MIGRATIONS, INSTALL, DOCS_OFF] })]])
+  seat(on, saved)
+  on('session.root', () => ({ value: '/repo' }))
+  on('tool.check', ($, e) => (e.tool === 'Bash' && String((e.input as { command?: string }).command).startsWith('rm ') ? { decision: 'deny', reason: 'the engine said no' } : { decision: 'allow' }))
+
+  // A plugin's query has nobody to ask, so a match is refused.
+  const editing = await $.tool.check({ tool: 'Edit', input: { file_path: '/repo/db/migrations/1.sql', old_string: 'a', new_string: 'b' } })
+  expect(editing.decision).toBe('deny')
+  expect(editing.reason).toContain("Don't touch migrations")
+  const installing = await $.tool.check({ tool: 'Bash', input: { command: 'npm install left-pad' } })
+  expect(installing.decision).toBe('deny')
+  expect(installing.reason).toContain('No new dependencies')
+  // A check that's off, a read and an unmatched command keep the engine's verdict; so does its deny.
+  expect((await $.tool.check({ tool: 'Edit', input: { file_path: '/repo/docs/a.md', old_string: 'a', new_string: 'b' } })).decision).toBe('allow')
+  expect((await $.tool.check({ tool: 'Read', input: { file_path: '/repo/db/migrations/1.sql' } })).decision).toBe('allow')
+  expect((await $.tool.check({ tool: 'Bash', input: { command: 'npm test' } })).decision).toBe('allow')
+  expect(await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf build' } })).toEqual({ decision: 'deny', reason: 'the engine said no' })
+  // A query counts no hit; a real call would.
+  expect(trackerIn(saved).rules?.[0]?.hits).toBeUndefined()
+  expect(countHit(countHit(trackerIn(saved), 'r1'), 'r1').rules?.[0]?.hits).toBe(2)
+})
+
+test("the brief and the checks that are on ride in Claude's system prompt; nothing when the brief is empty", async ($, on) => {
+  const t: Tracker = {
+    ...SAMPLE,
+    goal: 'Launch paid plans by November',
+    task: 'Build the pricing page',
+    guardrails: "Don't touch migrations",
+    rules: [MIGRATIONS, { ...INSTALL, isOn: false }],
+  }
+  seat(on, new Map<string, unknown>([['tracker', stored(t)]]))
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
+
+  const facts = { model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: [], tools: [], outputStyle: null }
+  const composed = await $.prompt.compose({ ...facts, traits: [] })
+  expect(composed.sections.map(section => section.id)).toEqual(['intro', 'conversation-tracker:brief'])
+  const brief = composed.sections[1]
+  expect(brief?.scope).toBe('session')
+  expect(brief?.text).toContain('Goal: Launch paid plans by November')
+  expect(brief?.text).toContain('Task: Build the pricing page')
+  expect(brief?.text).toContain("Guardrails: Don't touch migrations (work within these; if a step would cross one, ask the person first)")
+  expect(brief?.text).toContain("- Ask before editing migrations/** (Don't touch migrations)")
+  expect(brief?.text).toContain("Don't work around one")
+  expect(brief?.text).not.toContain('npm install')
+  expect(brief?.text).not.toContain('Done:')
+
+  // The one-line prompt (--bare) gets nothing added.
+  expect((await $.prompt.compose({ ...facts, traits: ['bare'] })).sections.map(section => section.id)).toEqual(['intro'])
+  // A goal alone, which every conversation gets, adds nothing.
+  expect(briefSection({ ...SAMPLE, goal: 'Something' })).toBeUndefined()
+  // A check that's on is enough by itself.
+  expect(briefSection({ ...SAMPLE, rules: [INSTALL] })).toContain('- Ask before running npm install (No new dependencies)')
+})
+
+test('/tracker guardrails suggests checks, off until the person turns one on', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(
+    on,
+    saved,
+    '{"rules":[{"kind":"path","pattern":"migrations/**","reason":"Don\'t touch migrations"},' +
+      '{"kind":"command","pattern":"npm install","reason":"No new dependencies"},{"kind":"path","pattern":"","reason":"dropped"}]}',
+  )
+  const words = "Don't touch migrations; no new dependencies"
+
+  const said = await command.run($, `guardrails ${words}`)
+  expect(said.text).toBe(`Set the guardrails: ${words}\nSuggested 2 guardrail checks, under Guardrails. Turn one on and Claude asks you before a matching edit or command.`)
+  expect(command.prompts[0]).toBe(`Guardrails: ${words}`)
+  expect(trackerIn(saved).rules).toEqual([
+    { id: 'r1', kind: 'path', pattern: 'migrations/**', reason: "Don't touch migrations", isOn: false },
+    { id: 'r2', kind: 'command', pattern: 'npm install', reason: 'No new dependencies', isOn: false },
+  ])
+  expect(trackerIn(saved).rulesFor).toBe(words)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^Suggested checks/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^Ask before editing/ }))?.text).toBe("Ask before editing migrations/** (Don't touch migrations)")
+  await ui.press({ key: 'rule:r1' })
+  expect(trackerIn(saved).rules?.[0]?.isOn).toBe(true)
+  await ui.press({ key: 'rule-dismiss:r2' })
+  expect(trackerIn(saved).rules?.[1]).toMatchObject({ isOn: false, dismissed: true })
+  await ui.unmount()
+
+  // The set-aside check waits under Dismissed, where Restore brings it back, off.
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await after.find({ type: 'Text', text: /^Suggested checks/ })).toBeUndefined()
+  expect((await after.find({ key: 'dismissed' }))?.text).toBe('▸ Dismissed (1)')
+  await after.press({ key: 'dismissed' })
+  await after.unmount()
+  const open = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await open.press({ key: 'restore:r2' })
+  expect(trackerIn(saved).rules?.[1]).toEqual({ id: 'r2', kind: 'command', pattern: 'npm install', reason: 'No new dependencies', isOn: false })
+  await open.unmount()
+
+  // The same words again: nothing to ask the model.
+  await command.run($, `guardrails ${words}`)
+  expect(command.prompts).toHaveLength(1)
+
+  // New words: the model hears which checks exist; nothing repeats one.
+  await command.run($, 'guardrails Keep it small')
+  expect(command.prompts[1]).toBe("Guardrails: Keep it small\n\nChecks the person already has or set aside (don't repeat them):\n- path migrations/**")
+  expect(trackerIn(saved).rules?.map(rule => [rule.id, rule.isOn])).toEqual([['r1', true], ['r3', false]])
+
+  // Cleared: suggestions never turned on go; the one that's on stays.
+  expect((await command.run($, 'guardrails')).text).toBe('Cleared the guardrails.')
+  expect(trackerIn(saved).rules?.map(rule => rule.id)).toEqual(['r1'])
+  expect(trackerIn(saved).rulesFor).toBeUndefined()
+})
+
+test('guardrails the updater fills in get suggested checks after the reply', async ($, on) => {
+  const saved = new Map<string, unknown>()
+  const prompts = await endTurn(
+    $,
+    on,
+    saved,
+    '{"guardrails":"Don\'t touch migrations","rules":[{"kind":"path","pattern":"migrations/**","reason":"Don\'t touch migrations"}]}',
+  )
+
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toBe("Guardrails: Don't touch migrations")
+  expect(trackerIn(saved).guardrails).toBe("Don't touch migrations")
+  expect(trackerIn(saved).rules).toEqual([{ id: 'r1', kind: 'path', pattern: 'migrations/**', reason: "Don't touch migrations", isOn: false }])
+  expect(saved.get('note')).toMatch(/^Suggested 1 guardrail check,/)
+})
+
+test('/tracker rule adds a check that is on; rule on, off, dismiss and restore switch it', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(on, saved, '{}')
+
+  expect((await command.run($, 'rule path db/migrations/**')).text).toBe('On: Ask before editing db/migrations/** [r1]. Claude now asks you first.')
+  expect((await command.run($, 'rule command git push')).text).toBe('On: Ask before running git push [r2]. Claude now asks you first.')
+  expect((await command.run($, 'rule command /(oops/')).text).toMatch(/^That isn't a command pattern a check can use\./)
+  expect((await command.run($, 'rule off r2')).text).toBe('Off: Ask before running git push')
+  expect((await command.run($, 'rules')).text).toBe(
+    '● Ask before editing db/migrations/** (you added it) [r1]\n○ Ask before running git push (you added it; off) [r2]',
+  )
+  expect((await command.run($, 'dismiss r1')).text).toBe('Dismissed: Ask before editing db/migrations/**')
+  expect((await command.run($, 'restore r1')).text).toBe('Restored (off): Ask before editing db/migrations/**')
+  expect((await command.run($, 'rule on r9')).text).toBe("There's no check r9 in the tracker.")
+  expect((await command.run($, 'rule')).text).toMatch(/^Use \/tracker rule path <glob>/)
+  // Typing the same check again turns it back on rather than adding another.
+  expect((await command.run($, 'rule path db/migrations/**')).text).toBe('On: Ask before editing db/migrations/** [r1]. Claude now asks you first.')
+  expect(trackerIn(saved).rules).toHaveLength(2)
+  // Checks the person types ask the model nothing.
+  expect(command.prompts).toEqual([])
+  expect(asTextOf(await command.run($, 'show'))).toContain('  ● Ask before editing db/migrations/** (you added it) [r1]')
+})
+
+test('saved files and the post-mortem keep the checks, without the bookkeeping', () => {
+  const t: Tracker = { ...SAMPLE, rules: [{ ...MIGRATIONS, hits: 2 }, { ...DOCS_OFF, dismissed: true }], rulesFor: 'x' }
+  expect(decode(encode({ version: 1, conversation: 'c', savedAt: '', isClosed: false, tracker: t }))?.tracker.rules).toEqual(t.rules)
+  expect(decode(JSON.stringify({ version: 1, tracker: { actions: [], questions: [], decisions: [], rules: 'old' } }))).toBeUndefined()
+  const request = postmortemRequest(t, '/p.html')
+  expect(request).toContain('"pattern": "migrations/**"')
+  expect(request).toContain('"hits": 2')
+  expect(request).not.toContain('docs/**')
+  expect(request).not.toContain('"rulesFor"')
+})
+
+function asTextOf(result: { text?: string }): string {
+  return result.text ?? ''
+}
+
+const NOTES_ONLY: Rule = { id: 'r4', kind: 'inside', pattern: '~/notes', reason: 'Keep every file in the notes folder', isOn: true }
+
+test('an "only inside" check stops a file edit anywhere outside its folder', () => {
+  const root = '/home/test/notes/app'
+  const home = '/home/test'
+  expect(isInside('/home/test/notes/notes.md', '~/notes', root, home)).toBe(true)
+  expect(isInside('/home/test/notes', '~/notes', root, home)).toBe(true)
+  expect(isInside('/home/test/notesy/x.md', '~/notes', root, home)).toBe(false)
+  expect(isInside('/tmp/scratch.txt', '~/notes', root, home)).toBe(false)
+  expect(isInside('/home/test/notes/../Other/x', '~/notes', root, home)).toBe(false)
+  // A relative folder reads from the project root; so does a relative file.
+  expect(isInside('/home/test/notes/app/src/a.ts', 'src', root, home)).toBe(true)
+  expect(isInside('src/a.ts', 'src', root, home)).toBe(true)
+  expect(isInside('/home/test/notes/app/docs/a.md', 'src', root, home)).toBe(false)
+
+  // Outside every such folder is a match; inside any one of them is not.
+  const rules = [NOTES_ONLY, { ...NOTES_ONLY, id: 'r5', pattern: '/tmp/build' }]
+  expect(matchCall(rules, 'Write', { file_path: '/tmp/scratch.txt' }, root, home)?.rule.id).toBe('r4')
+  expect(matchCall(rules, 'Write', { file_path: '/tmp/build/out.js' }, root, home)).toBeUndefined()
+  expect(matchCall(rules, 'Edit', { file_path: '/home/test/notes/notes.md' }, root, home)).toBeUndefined()
+  // It reads file edits only, and a named path still matches first.
+  expect(matchCall(rules, 'Bash', { command: 'echo hi > /tmp/x' }, root, home)).toBeUndefined()
+  expect(matchCall([MIGRATIONS, NOTES_ONLY], 'Edit', { file_path: '/home/test/notes/db/migrations/1.sql' }, root, home)?.rule.id).toBe('r1')
+  expect(checkReason(NOTES_ONLY, true)).toBe(
+    'Ask before editing outside ~/notes: your guardrail "Keep every file in the notes folder" (r4). Turn it off in the tracker to stop asking.',
+  )
+
+  // A folder written as a glob reads as the folder; a glob inside one is refused.
+  expect(proposal('inside', 'src/**', 'x')).toEqual({ kind: 'inside', pattern: 'src', reason: 'x' })
+  expect(proposal('inside', '~/notes/', 'x')).toEqual({ kind: 'inside', pattern: '~/notes', reason: 'x' })
+  expect(proposal('inside', 'src/*/lib', 'x')).toBeUndefined()
+  // The model is told the project root, for "stay in this repo".
+  expect(rulesPrompt('Stay in this repo', [], '/repo')).toBe('Project root: /repo\nGuardrails: Stay in this repo')
+})
+
+test('/tracker rule only adds a folder check that holds edits elsewhere for the OK', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(on, saved, '{}')
+  on('session.root', () => ({ value: '/home/test/notes' }))
+  on('tool.check', () => ({ decision: 'allow' }))
+
+  expect((await command.run($, 'rule only ~/notes')).text).toBe('On: Ask before editing outside ~/notes [r1]. Claude now asks you first.')
+  expect((await command.run($, 'rule only src/*/x')).text).toMatch(/^That isn't a folder a check can use\./)
+  const outside = await $.tool.check({ tool: 'Write', input: { file_path: '/tmp/scratch.txt', content: 'x' } })
+  expect(outside.decision).toBe('deny')
+  expect(outside.reason).toContain('Ask before editing outside ~/notes: a check the person added (r1)')
+  expect((await $.tool.check({ tool: 'Write', input: { file_path: '/home/test/notes/notes.md', content: 'x' } })).decision).toBe('allow')
+  expect(briefSection(trackerIn(saved))).toContain('- Ask before editing outside ~/notes (you added it)')
+})
+
+test('guardrails with nothing a check can enforce say so, in the reply and the pane', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const command = aCommand(on, saved, '{"rules":[]}')
+
+  const said = await command.run($, 'guardrails Keep the tone friendly')
+  expect(said.text).toBe(
+    'Set the guardrails: Keep the tone friendly\nNo checks fit these guardrails. A check asks before editing files you name (/tracker rule path <glob>), before editing outside a folder (/tracker rule only <folder>), or before running a command (/tracker rule command <words>).',
+  )
+  expect(trackerIn(saved).rulesFor).toBe('Keep the tone friendly')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'No checks fit these guardrails. /tracker rule adds one.' })).toBeDefined()
+  await ui.unmount()
+
+  // Once there's a check, the line goes.
+  await command.run($, 'rule command git push')
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await after.find({ type: 'Text', text: /^No checks fit/ })).toBeUndefined()
+  await after.unmount()
+})
+
+test('a suggestion that fails says so, and tries again after the next reply', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, rules: [MIGRATIONS] })]])
+  const failing = aCommand(on, saved, 'Sorry, I cannot help with that.')
+
+  expect((await failing.run($, 'guardrails Leave the migrations alone')).text).toBe(
+    "Set the guardrails: Leave the migrations alone\nCouldn't suggest checks just now; they'll be suggested after the next reply.",
+  )
+  // Not marked as suggested, so the next reply tries again.
+  expect(trackerIn(saved).rulesFor).toBeUndefined()
+})
+
+test('a suggestion that finds only checks already there says so', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, rules: [MIGRATIONS] })]])
+  const command = aCommand(on, saved, '{"rules":[{"kind":"path","pattern":"migrations/**","reason":"Leave the migrations alone"}]}')
+
+  expect((await command.run($, 'guardrails Leave the migrations alone')).text).toBe(
+    'Set the guardrails: Leave the migrations alone\nThe checks that fit these guardrails are already there.',
+  )
 })

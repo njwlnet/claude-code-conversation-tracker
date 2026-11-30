@@ -1,10 +1,29 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { ActionItem, Decision, Entry, Framing, Kind, Question, Side, Sidequest, Tracker } from '../types'
-import { askNote, BRIEF, BRIEF_LABEL, markAsked, postmortemRequest, unasked } from './brief'
+import type { ActionItem, Decision, Entry, Framing, Kind, Question, Rule, Side, Sidequest, Tracker } from '../types'
+import { askNote, BRIEF, BRIEF_LABEL, BRIEF_SECTION, briefSection, markAsked, postmortemRequest, unasked } from './brief'
 import { add, dismiss, edit, find, frame, onSide, restore, toggle, toggleSide } from './edits'
 import { editLine, ENTRY_SYSTEM, entryPrompt, parseEntry } from './entry'
+import {
+  addRule,
+  checkReason,
+  clearSuggestions,
+  countHit,
+  describe,
+  dismissRule,
+  findRule,
+  isChecked,
+  matchCall,
+  parseRules,
+  proposal,
+  restoreRule,
+  RULES_SYSTEM,
+  rulesPrompt,
+  setRule,
+  suggest,
+  TYPED_REASON,
+} from './rules'
 import { decode, encode, savedPath } from './saved'
 import {
   applyChanges,
@@ -90,10 +109,14 @@ function asText(t: Tracker): string {
     ...items.filter(item => item.status !== 'open'),
   ]
 
+  const checks = kept(t.rules ?? []).map(
+    rule => `  ${rule.isOn ? '●' : '○'} ${describe(rule)} (${ruleMeta(rule)}${rule.isOn ? '' : '; suggested, off'}) [${rule.id}]`,
+  )
+
   return [
     t.title ?? 'Untitled conversation',
     `Goal: ${t.goal ?? 'not clear yet'}`,
-    ...BRIEF.map(part => `${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`),
+    ...BRIEF.flatMap(part => [`${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`, ...(part === 'guardrails' ? checks : [])]),
     summary(t),
     ...section(
       'Action items',
@@ -126,6 +149,14 @@ function asText(t: Tracker): string {
       }),
     ),
   ].join('\n')
+}
+
+// A guardrail check's note: the guardrail it comes from, and how many of
+// Claude's calls it has stopped for the person's OK.
+function ruleMeta(rule: Rule): string {
+  const hits = rule.hits ?? 0
+
+  return hits === 0 ? rule.reason : `${rule.reason}; stopped ${hits} ${hits === 1 ? 'call' : 'calls'}`
 }
 
 // Open items first, in the order they came up; finished ones below, the
@@ -198,9 +229,14 @@ async function trackerFile($: EngineInterface, conversation: string): Promise<st
 
 // Writes this conversation's tracker, and whether its pane is closed, to its
 // file. A failed write says so on the status line; the tracker itself stands.
+// Only state bound to this conversation is written: once the session has
+// ended (a `claude -p` run exits while an update is still in flight, and the
+// state then reads empty) or before its tracker is loaded, writing would wipe
+// the file or fill it with another conversation's tracker.
 async function persist($: EngineInterface): Promise<void> {
   try {
     const conversation = await $.session.id()
+    if ((await read($, loadedFor)) !== conversation) return
     const text = encode({
       version: 1,
       conversation,
@@ -344,7 +380,11 @@ const NOT_THE_PERSON = new Set<string>([
 const ADD = /^add\s+(?:(action|question|decision|sidequest)s?\s*:\s*)?([\s\S]*)$/i
 const EDIT = /^edit\s+([aqds]\d+)\s*([\s\S]*)$/i
 const FRAME = /^(title|goal|task|guardrails|done)\b\s*([\s\S]*)$/i
-const SET_ASIDE = /^(dismiss|restore)\s+([aqds]\d+)\s*$/i
+const SET_ASIDE = /^(dismiss|restore)\s+([aqdsr]\d+)\s*$/i
+const RULE_ADD = /^rule\s+(path|only|inside|command)\s+([\s\S]+)$/i
+const RULE_SWITCH = /^rule\s+(on|off)\s+(r\d+)\s*$/i
+const RULE_USAGE =
+  'Use /tracker rule path <glob> to have Claude ask before editing matching files, /tracker rule only <folder> to have it ask before editing anything outside that folder, /tracker rule command <words> to have it ask before running matching commands, /tracker rule on <id> or off <id>, and /tracker rules to list them.'
 const SECTION: Record<Kind, string> = {
   action: 'Action items',
   question: 'Open questions',
@@ -352,7 +392,7 @@ const SECTION: Record<Kind, string> = {
   sidequest: 'Sidequests',
 }
 const USAGE =
-  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, or /tracker postmortem. Type each on its own.'
+  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, /tracker rule path <glob>, rule only <folder> or rule command <words> (guardrail checks; /tracker rules lists them), or /tracker postmortem. Type each on its own.'
 
 // Reads what the person typed into an item's fields (owner, due date, reason)
 // with the same model as the updater; the words as typed if that fails.
@@ -379,6 +419,54 @@ async function startCommand($: EngineInterface, command: string): Promise<void> 
   if (!filled.isFilled) {
     await flashStatus($, `Type "${command.trim()} …" in the message box.`, 15_000)
   }
+}
+
+// Once the guardrails have words the checks weren't suggested from: asks the
+// model which of those limits a program can check, and adds them as
+// suggestions, off until the person turns them on. A failed call tries again
+// after the next reply.
+// What a suggestion came to: how many checks were new, and how many fitted
+// at all; undefined when there was nothing to ask or the model couldn't say.
+type Suggested = { added: number; fitted: number } | undefined
+
+async function proposeRules($: EngineInterface): Promise<Suggested> {
+  const t = await read($, tracker)
+  const words = t.guardrails
+  if (words === undefined || t.rulesFor === words) return undefined
+  const root = await $.session.root().catch(() => '')
+  const reply = await $.model.complete({
+    model: MODEL,
+    system: RULES_SYSTEM,
+    prompt: rulesPrompt(words, (t.rules ?? []).filter(rule => rule.isOn || rule.dismissed === true), root),
+    maxTokens: 600,
+    timeoutMs: 30_000,
+  })
+  const proposals = reply.isAnswered ? parseRules(reply.text) : undefined
+  if (proposals === undefined) return undefined
+  let added = 0
+  await changeTracker($, now => {
+    const result = suggest(now ?? EMPTY, proposals, words)
+    added = result.added
+
+    return result.tracker
+  })
+
+  return { added, fitted: proposals.length }
+}
+
+function suggested(count: number): string {
+  return `Suggested ${count} guardrail ${count === 1 ? 'check' : 'checks'}, under Guardrails. Turn one on and Claude asks you before a matching edit or command.`
+}
+
+const NO_CHECKS =
+  'No checks fit these guardrails. A check asks before editing files you name (/tracker rule path <glob>), before editing outside a folder (/tracker rule only <folder>), or before running a command (/tracker rule command <words>).'
+
+// What /tracker guardrails says about the checks after setting them.
+function aboutChecks(result: Suggested): string {
+  if (result === undefined) return "Couldn't suggest checks just now; they'll be suggested after the next reply."
+  if (result.added > 0) return suggested(result.added)
+
+  return result.fitted > 0 ? 'The checks that fit these guardrails are already there.' : NO_CHECKS
 }
 
 // After each of Claude's replies: ask the model what the tracker should gain
@@ -415,8 +503,12 @@ async function runUpdater($: EngineInterface, exchange: string): Promise<void> {
 
     return after
   })
+  // Guardrails this reply set, or changed, may hold limits a check can enforce.
+  const checks = (await proposeRules($).catch(() => undefined))?.added ?? 0
   if (ticked.length > 0) {
     await flashStatus($, `Ticked off: ${ticked.join('; ')}. Untick it to undo.`, 10_000)
+  } else if (checks > 0) {
+    await flashStatus($, suggested(checks), 20_000)
   } else {
     await update($, note, () => null)
   }
@@ -543,6 +635,48 @@ export const register: Register = on => {
     return next({ ...e, text, context: [...(e.context ?? []), askNote(parts)] })
   })
 
+  // The brief rides in Claude's system prompt on every request, after the
+  // engine's own sections, so it outlasts the early messages being summarized.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if ((e.traits ?? []).includes('bare')) return composed
+    try {
+      const text = briefSection(await read($, tracker))
+      if (text === undefined) return composed
+
+      return {
+        sections: [...composed.sections.filter(section => section.id !== BRIEF_SECTION), { id: BRIEF_SECTION, text, scope: 'session' }],
+      }
+    } catch {
+      return composed
+    }
+  })
+
+  // Before a file edit or shell command runs: a guardrail check that's on and
+  // matches it puts the call to the person, with the guardrail as the reason,
+  // whatever the permission mode. Where nobody can be asked (a scheduled run)
+  // the call is refused instead. A deny already reached stands; a call that
+  // matches nothing keeps the engine's verdict, as does any failure here.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (verdict.decision === 'deny' || e.op !== undefined || !isChecked(e.tool)) return verdict
+    try {
+      const rules = (await read($, tracker)).rules ?? []
+      if (!rules.some(rule => rule.isOn && rule.dismissed !== true)) return verdict
+      const needsHome = rules.some(rule => rule.isOn && rule.dismissed !== true && rule.kind === 'inside')
+      const home = needsHome ? ((await $.env.get('HOME')) ?? '') : ''
+      const hit = matchCall(rules, e.tool, e.input, await $.session.root(), home)
+      if (hit === undefined) return verdict
+      const canAsk = e.approver !== undefined
+      // A real call counts; a plugin's query about one doesn't.
+      if (e.tool_use_id !== undefined) await changeTracker($, now => countHit(now ?? EMPTY, hit.rule.id))
+
+      return { decision: canAsk ? 'ask' : 'deny', reason: checkReason(hit.rule, canAsk) }
+    } catch {
+      return verdict
+    }
+  })
+
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && e.reason === 'answer') {
       const messages = await $.session.messages()
@@ -608,6 +742,50 @@ export const register: Register = on => {
     const framing = typed.match(FRAME)
     const settingAside = typed.match(SET_ASIDE)
 
+    if (settingAside !== null && /^r/i.test(settingAside[2] ?? '')) {
+      const isDismiss = settingAside[1]?.toLowerCase() === 'dismiss'
+      const rule = findRule(await read($, tracker), settingAside[2] ?? '')
+      if (rule === undefined) return { text: `There's no check ${settingAside[2]} in the tracker.` }
+      await changeTracker($, now => (isDismiss ? dismissRule : restoreRule)(now ?? EMPTY, rule.id))
+
+      return { text: `${isDismiss ? 'Dismissed' : 'Restored (off)'}: ${describe(rule)}` }
+    }
+
+    const addingRule = typed.match(RULE_ADD)
+    if (addingRule !== null) {
+      const word = addingRule[1]?.toLowerCase()
+      const kind = word === 'only' ? 'inside' : word
+      const one = proposal(kind, addingRule[2], TYPED_REASON)
+      if (one === undefined) return { text: `That isn't a ${kind === 'inside' ? 'folder' : `${kind} pattern`} a check can use. ${RULE_USAGE}` }
+      let added: Rule | undefined
+      await changeTracker($, now => {
+        const result = addRule(now ?? EMPTY, one)
+        added = result.rule
+
+        return result.tracker
+      })
+
+      return { text: `On: ${describe(one)}${added === undefined ? '' : ` [${added.id}]`}. Claude now asks you first.` }
+    }
+    const switching = typed.match(RULE_SWITCH)
+    if (switching !== null) {
+      const isOn = switching[1]?.toLowerCase() === 'on'
+      const rule = findRule(await read($, tracker), switching[2] ?? '')
+      if (rule === undefined || rule.dismissed === true) return { text: `There's no check ${switching[2]} in the tracker.` }
+      await changeTracker($, now => setRule(now ?? EMPTY, rule.id, isOn))
+
+      return { text: `${isOn ? 'On' : 'Off'}: ${describe(rule)}` }
+    }
+    if (/^rules$/i.test(typed)) {
+      const rules = ((await read($, tracker)).rules ?? []).filter(rule => rule.dismissed !== true)
+      if (rules.length === 0) return { text: `No guardrail checks yet. ${RULE_USAGE}` }
+
+      return {
+        text: rules.map(rule => `${rule.isOn ? '●' : '○'} ${describe(rule)} (${ruleMeta(rule)}${rule.isOn ? '' : '; off'}) [${rule.id}]`).join('\n'),
+      }
+    }
+    if (/^rule\b/i.test(typed)) return { text: RULE_USAGE }
+
     if (settingAside !== null) {
       const verb = settingAside[1]?.toLowerCase()
       const id = settingAside[2] ?? ''
@@ -623,13 +801,22 @@ export const register: Register = on => {
       const field = (Object.keys(FRAME_WORD) as Framing[]).find(one => FRAME_WORD[one] === word) ?? 'title'
       const words = framing[2] ?? ''
       // "/tracker done a3" reads like ticking a3 off, which a click does.
-      if (field === 'doneWhen' && /^[aqds]\d+$/i.test(words.trim())) {
+      if (field === 'doneWhen' && /^[aqdsr]\d+$/i.test(words.trim())) {
         return { text: `To tick ${words.trim()} off, click its box. /tracker done <words> sets what finished looks like.` }
       }
       await changeTracker($, now => frame(now ?? EMPTY, field, words))
       const name = FRAME_NAME[field]
+      if (words.trim() === '') {
+        if (field === 'guardrails') await changeTracker($, now => clearSuggestions(now ?? EMPTY))
 
-      return { text: words.trim() === '' ? `Cleared the ${name}.` : `Set the ${name}: ${words.trim()}` }
+        return { text: `Cleared the ${name}.` }
+      }
+      // New guardrails: which of them a check can enforce, said either way.
+      if (field !== 'guardrails') return { text: `Set the ${name}: ${words.trim()}` }
+      const before = await read($, tracker)
+      const result = before.rulesFor === before.guardrails ? 'same' : await proposeRules($).catch(() => undefined)
+
+      return { text: `Set the ${name}: ${words.trim()}${result === 'same' ? '' : `\n${aboutChecks(result)}`}` }
     }
 
     if (adding !== null) {
@@ -960,6 +1147,58 @@ export const register: Register = on => {
       </Box>
     )
 
+    // The guardrail checks, under the Guardrails line: a ● or ○ that turns one
+    // on or off, what it asks about and why, and an ✕ while the pointer is
+    // over it that sets it aside.
+    const shownRules = (t.rules ?? []).filter(rule => rule.dismissed !== true)
+    // Guardrails the model found nothing checkable in say so, so nobody looks
+    // for a ○ that was never coming.
+    const hasNoChecks = t.guardrails !== undefined && t.rulesFor === t.guardrails && (t.rules ?? []).length === 0
+    const rulesBlock =
+      shownRules.length === 0 ? (
+        hasNoChecks ? (
+          <Box key="rules" marginLeft={2}>
+            <Text dimColor>No checks fit these guardrails. /tracker rule adds one.</Text>
+          </Box>
+        ) : null
+      ) : (
+        <Box key="rules" flexDirection="column" marginLeft={2}>
+          {shownRules.some(rule => !rule.isOn) ? (
+            <Text dimColor>Suggested checks: click ○ to turn one on, and Claude asks you before a matching call.</Text>
+          ) : null}
+          {shownRules.map(rule => (
+            <Box key={`rule-row:${rule.id}`} flexDirection="row" gap={1}>
+              <Button
+                key={`rule:${rule.id}`}
+                label={rule.isOn ? '●' : '○'}
+                plain
+                dimColor={!rule.isOn}
+                onPress={() => changeTracker($, now => setRule(now ?? EMPTY, rule.id, !rule.isOn))}
+              />
+              <Box flexShrink={1}>
+                <Text dimColor={!rule.isOn}>
+                  {describe(rule)}
+                  <Text dimColor> ({ruleMeta(rule)})</Text>
+                </Text>
+              </Box>
+              <Box width={2} flexShrink={0}>
+                <Box display="none" hover={{ display: 'flex' }}>
+                  <Button
+                    key={`rule-dismiss:${rule.id}`}
+                    label="✕"
+                    plain
+                    dimColor
+                    onPress={() => changeTracker($, now => dismissRule(now ?? EMPTY, rule.id))}
+                  />
+                </Box>
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      )
+    const dismissedRules = (t.rules ?? []).filter(rule => rule.dismissed === true)
+    const dismissedCount = dismissed.length + dismissedRules.length
+
     return (
       <Box flexDirection="column">
         {framing(
@@ -982,7 +1221,7 @@ export const register: Register = on => {
           </Text>,
           t.goal,
         )}
-        {BRIEF.map(part =>
+        {BRIEF.flatMap(part => [
           framing(
             part,
             <Text dimColor>
@@ -990,7 +1229,8 @@ export const register: Register = on => {
             </Text>,
             t[part],
           ),
-        )}
+          ...(part === 'guardrails' && rulesBlock !== null ? [rulesBlock] : []),
+        ])}
         <Box marginTop={1}>
           <Text>{summary(t)}</Text>
         </Box>
@@ -1038,11 +1278,11 @@ export const register: Register = on => {
             }}
           />
         </Box>
-        {dismissed.length === 0 ? null : (
+        {dismissedCount === 0 ? null : (
           <Box flexDirection="column" marginTop={1}>
             <Button
               key="dismissed"
-              label={`${isDismissedShown ? '▾' : '▸'} Dismissed (${dismissed.length})`}
+              label={`${isDismissedShown ? '▾' : '▸'} Dismissed (${dismissedCount})`}
               plain
               dimColor
               onPress={() => update($, showDismissed, now => !(now ?? false))}
@@ -1059,6 +1299,22 @@ export const register: Register = on => {
                       plain
                       dimColor
                       onPress={() => changeTracker($, now => restore(now ?? EMPTY, item.id))}
+                    />
+                  </Box>
+                ))
+              : null}
+            {isDismissedShown
+              ? dismissedRules.map(rule => (
+                  <Box flexDirection="row" gap={1}>
+                    <Box flexShrink={1}>
+                      <Text dimColor>{describe(rule)}</Text>
+                    </Box>
+                    <Button
+                      key={`restore:${rule.id}`}
+                      label="Restore"
+                      plain
+                      dimColor
+                      onPress={() => changeTracker($, now => restoreRule(now ?? EMPTY, rule.id))}
                     />
                   </Box>
                 ))
