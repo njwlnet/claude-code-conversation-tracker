@@ -3,12 +3,13 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import type { Rule, Tracker } from '../types'
-import { add, dismiss, edit, restore } from '../hooks/edits'
+import { add, dismiss, edit, onSide, restore } from '../hooks/edits'
 import { editLine, parseEntry } from '../hooks/entry'
 import { decode, encode } from '../hooks/saved'
 import { ASK_MARK, askNote, briefSection, POSTMORTEM_MARK, postmortemRequest, PR_MARK, unasked } from '../hooks/brief'
 import { branchOf, carryOver, copyFromGit, GIT_BRANCH, GIT_DEFAULT, GIT_WHERE, latestOffer } from '../hooks/branch'
 import { checkReason, countHit, isInside, matchCall, matchesCommand, matchesPath, proposal, rulesPrompt } from '../hooks/rules'
+import { checkMark, checkState, markStale, recordRun, runFailed, runSummary, setCheck, shellArgv, tailOf } from '../hooks/check'
 import { applyChanges, buildPrompt, earlierStretches, isPostmortemTurn, latestExchange, parseChanges } from '../hooks/updater'
 
 const PANE = {
@@ -931,49 +932,129 @@ test("a helper agent's turn fills its own tracker, titled with its task, and lea
   ])
 })
 
-test("each helper agent's tracker is a closed line under Helper agents that opens to its items", async ($, on) => {
+test("helper agents' items sit straight under Helper agents, counted like any section, finished ones folded", async ($, on) => {
+  const auth = {
+    agent: 'agent-1',
+    title: 'Review the auth code',
+    tracker: {
+      actions: [
+        { id: 'a1', text: 'Fix the token check', owner: 'Claude', status: 'open' as const },
+        { id: 'a2', text: 'Read the session code', status: 'done' as const, doneOn: '2026-11-01' },
+      ],
+      questions: [{ id: 'q1', text: 'Should sessions expire after a day?', status: 'open' as const }],
+      decisions: [],
+    },
+  }
   const saved = new Map<string, unknown>([
     [
       'tracker',
-      stored({
-        ...SAMPLE,
-        side: [
-          {
-            agent: 'agent-1',
-            title: 'Review the auth code',
-            tracker: {
-              actions: [{ id: 'a1', text: 'Fix the token check', owner: 'Claude', status: 'open' }],
-              questions: [{ id: 'q1', text: 'Should sessions expire after a day?', status: 'open' }],
-              decisions: [],
-            },
-          },
-          { agent: 'agent-2', title: 'Nothing yet', tracker: { actions: [], questions: [], decisions: [] } },
-        ],
-      }),
+      stored({ ...SAMPLE, side: [auth, { agent: 'agent-2', title: 'Nothing yet', tracker: { actions: [], questions: [], decisions: [] } }] }),
     ],
   ])
   seat(on, saved)
   mock.clock(on, { now: new Date(2026, 10, 2, 9).getTime() })
 
-  const closed = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await closed.find({ type: 'Text', text: 'Helper agents (1)' })).toBeDefined()
-  expect((await closed.find({ key: 'side:agent-1' }))?.text).toBe('▸ Review the auth code (2 open)')
-  // An agent with nothing tracked isn't listed; the main counts leave agents out.
-  expect(await closed.find({ key: 'side:agent-2' })).toBeUndefined()
-  expect(await headings(closed)).toEqual(['Action items (5)', 'Open questions (3)', 'Decisions (3)', 'Helper agents (1)'])
-  expect(await closed.find({ type: 'Text', text: /^Fix the token check/ })).toBeUndefined()
-  await closed.press({ key: 'side:agent-1' })
-  expect(saved.get('openSides')).toEqual(['agent-1'])
-  await closed.unmount()
-
-  const open = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await open.find({ key: 'side:agent-1' }))?.text).toBe('▾ Review the auth code (2 open)')
-  expect((await open.find({ type: 'Text', text: /^Fix the token check/ }))?.text).toBe('Fix the token check (owner: Claude)')
-  await open.press({ key: 'side-tick:agent-1:a1' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The count is the items, as in every other section; an agent with nothing
+  // tracked isn't listed, and no line folds the items away.
+  expect(await headings(ui)).toEqual(['Action items (5)', 'Open questions (3)', 'Decisions (3)', 'Helper agents (3)'])
+  expect(await ui.find({ key: 'side:agent-1' })).toBeUndefined()
+  // Named by its task, which is known.
+  expect(await ui.find({ type: 'Text', text: 'Review the auth code' })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^Fix the token check/ }))?.text).toBe('Fix the token check (owner: Claude)')
+  expect((await ui.find({ type: 'Text', text: /^Should sessions expire/ }))?.text).toBe('Should sessions expire after a day?')
+  // Its finished item folds under a Completed line of its own.
+  expect((await ui.find({ key: 'done:side:agent-1' }))?.text).toBe('▸ Completed (1)')
+  expect(await ui.find({ type: 'Text', text: /^Read the session code/ })).toBeUndefined()
+  await ui.press({ key: 'done:side:agent-1' })
+  expect(saved.get('shownDone')).toEqual(['side:agent-1'])
+  await ui.press({ key: 'side-tick:agent-1:a1' })
   expect(trackerIn(saved).side?.[0]?.tracker.actions[0]).toMatchObject({ status: 'done', doneOn: '2026-11-02' })
   // The main list's a1 is another item, untouched.
   expect(trackerIn(saved).actions[0]).toEqual(SAMPLE.actions[0])
-  await open.unmount()
+  await ui.unmount()
+
+  const opened = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await opened.find({ key: 'done:side:agent-1' }))?.text).toBe('▾ Completed (2)')
+  expect((await opened.find({ type: 'Text', text: /^Read the session code/ }))?.text).toBe('Read the session code (done Nov 1)')
+  await opened.unmount()
+})
+
+test('a lone helper agent whose task is unknown gets no name under the heading; several get numbers', async ($, on) => {
+  const one = (agent: string, text: string) => ({
+    agent,
+    title: 'Helper agent',
+    tracker: { actions: [], questions: [{ id: 'q1', text, status: 'open' as const }], decisions: [] },
+  })
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, side: [one('agent-1', 'Does the address forward mail?')] })]])
+  seat(on, saved)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const lone = await $.ui.mount({ ...PANE, surface })
+    expect(await lone.find({ type: 'Text', text: 'Helper agents (1)' })).toBeDefined()
+    // "Helper agents" isn't said twice.
+    expect(await lone.find({ type: 'Text', text: /^Helper agent( \d+)?$/ })).toBeUndefined()
+    expect(await lone.find({ type: 'Text', text: 'Does the address forward mail?' })).toBeDefined()
+    await lone.unmount()
+  }
+
+  saved.set('tracker', stored({ ...SAMPLE, side: [one('agent-1', 'First?'), one('agent-2', 'Second?')] }))
+  const several = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await several.find({ type: 'Text', text: 'Helper agents (2)' })).toBeDefined()
+  expect(await several.find({ type: 'Text', text: 'Helper agent 1' })).toBeDefined()
+  expect(await several.find({ type: 'Text', text: 'Helper agent 2' })).toBeDefined()
+  await several.unmount()
+})
+
+test("a helper agent's task is noted as it starts, so its tracker is titled even once the engine stops listing it", async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  seat(on, saved)
+  mock.clock(on, { now: new Date(2026, 9, 31, 12).getTime() })
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'agent-7' }))
+  on('session.messages', () => ({
+    value: [
+      { role: 'user', text: 'Does the noreply address forward mail?', toolUses: [] },
+      { role: 'assistant', text: 'The docs do not say. Is there a setting to block pushes?', toolUses: [] },
+    ],
+  }))
+  // The agent has ended: the engine no longer lists it.
+  on('agent.list', () => ({ value: [] }))
+  on('model.complete', () => ({
+    value: { isAnswered: true, text: '{"questions":[{"text":"Is there a setting to block pushes?"}]}', usage: USAGE },
+  }))
+  on('turn.complete', ($, e) => ({ text: e.answer }))
+
+  await $.agent.spawn({
+    tool_use_id: 'toolu_1',
+    prompt: 'Check the docs',
+    description: 'Check GitHub noreply email behavior',
+    subagentType: 'web-fetch',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: 'claude-opus-5-5',
+    background: false,
+    fork: false,
+  })
+  expect(saved.get('agentTasks')).toEqual({ 'agent-7': 'Check GitHub noreply email behavior' })
+  let finished!: () => void
+  const done = new Promise<void>(resolve => {
+    finished = resolve
+  })
+  watchers.get(saved)?.push((key, value) => {
+    if (key === 'tracker' && (value as { value: Tracker }).value.side !== undefined) finished()
+  })
+  await $.turn.complete({ answer: 'The docs do not say.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer', agentId: 'agent-7' })
+  await done
+  expect(trackerIn(saved).side?.[0]?.title).toBe('Check GitHub noreply email behavior')
+})
+
+test('a side tracker titled with the stand-in takes the real task name once it is known', () => {
+  const empty: Tracker = { actions: [], questions: [], decisions: [] }
+  const first = onSide(empty, 'agent-1', 'Helper agent', side => side)
+  expect(first.side?.[0]?.title).toBe('Helper agent')
+  const named = onSide(first, 'agent-1', 'Review the auth code', side => side)
+  expect(named.side?.[0]?.title).toBe('Review the auth code')
+  // A tick (no title given) keeps the name.
+  expect(onSide(named, 'agent-1', '', side => side).side?.[0]?.title).toBe('Review the auth code')
 })
 
 test("each section's Completed line starts folded, shows its finished items, and folds them away again", async ($, on) => {
@@ -1138,6 +1219,34 @@ test('once the pane is closed the band offers it back, on every surface', async 
     await ui.unmount()
   }
   expect(opened).toEqual(['tracker', 'tracker', 'tracker', 'tracker'])
+})
+
+test("the pane's Hide closes it, and the band then offers it back", async ($, on) => {
+  // Bound to this conversation, so the closed mark is saved to its file.
+  const saved = new Map<string, unknown>([
+    ['tracker', stored(SAMPLE)],
+    ['loadedFor', 'conv-1'],
+  ])
+  const closed: string[] = []
+  seat(on, saved)
+  on('ui.close', ($, e) => {
+    closed.push(e.id)
+
+    return { value: undefined }
+  })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ key: 'hide' }))?.props).toMatchObject({ label: 'Hide' })
+  await pane.press({ key: 'hide' })
+  await pane.unmount()
+
+  expect(closed).toEqual(['tracker'])
+  expect(saved.get('isClosed')).toBe(true)
+  expect(JSON.parse(disks.get(saved)?.get(SAVED_AT) ?? '{}').isClosed).toBe(true)
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ key: 'show' })).toBeDefined()
+  await band.unmount()
 })
 
 // Lets work a hook started without waiting for it (a queued update, a
@@ -1899,4 +2008,176 @@ test('with no checks fitting, the pane says so on the terminal as on the desktop
     expect(await ui.find({ type: 'Text', text: 'No checks fit these guardrails. /tracker rule adds one.' })).toBeDefined()
     await ui.unmount()
   }
+})
+
+// The Done check: a command Done is measured by, run in the project folder.
+
+// Answers the check's shell run with `outcome`, and counts those runs.
+function aCheck(on: On, outcome: { exitCode: number; stdout?: string; stderr?: string }) {
+  const ran: { argv: string[]; cwd?: string; timeoutMs?: number }[] = []
+  on('session.root', () => ({ value: '/repo' }))
+  on('process.run', ($, e) => {
+    // The tracker's own branch lookups: not a git repository here.
+    if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    ran.push({ argv: [...e.argv], cwd: e.init?.cwd, timeoutMs: e.init?.timeoutMs })
+
+    return {
+      value: { exitCode: outcome.exitCode, stdout: outcome.stdout ?? '', stderr: outcome.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false },
+    }
+  })
+
+  return ran
+}
+
+test('/tracker check sets the command Done is measured by and runs it in the project folder; the pane shows it passed', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, doneWhen: 'The tests pass' })]])
+  const command = aCommand(on, saved, '{}')
+  const ran = aCheck(on, { exitCode: 0, stdout: 'Tests: 12 passed' })
+
+  expect((await command.run($, 'check npm test')).text).toBe(
+    'Done check set: npm test. Running it now in the project folder; it runs again after any turn that changes files, and /tracker run runs it on demand.',
+  )
+  await until(() => trackerIn(saved).check?.last !== undefined)
+  // Through a shell, so its PATH holds, in the project folder, with a time limit.
+  expect(ran).toEqual([{ argv: ['/bin/sh', '-c', 'npm test'], cwd: '/repo', timeoutMs: 300_000 }])
+  expect(trackerIn(saved).check).toEqual({
+    command: 'npm test',
+    last: { passed: true, exitCode: 0, at: new Date(2026, 9, 31, 12).toISOString(), ms: 0, tail: 'Tests: 12 passed' },
+  })
+  expect(saved.get('checking')).toBe(false)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: '✓' }))?.props).toMatchObject({ color: 'success' })
+    expect((await ui.find({ type: 'Text', text: /^npm test/ }))?.text).toBe('npm test (passed Oct 31, 12:00, under 1s)')
+    expect((await ui.find({ key: 'check-run' }))?.text).toBe('Run')
+    await ui.unmount()
+  }
+  expect(asTextOf(await command.run($, 'show'))).toContain('Done: The tests pass\n  ✓ npm test (passed Oct 31, 12:00, under 1s)')
+
+  expect((await command.run($, 'check')).text).toBe('Cleared the Done check.')
+  expect(trackerIn(saved).check).toBeUndefined()
+  expect((await command.run($, 'run')).text).toBe('No Done check yet. /tracker check <command> sets one, such as /tracker check npm test.')
+})
+
+test('a failing Done check shows red with its last lines, and /tracker run reports them', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, check: { command: 'npm test' } })]])
+  const command = aCommand(on, saved, '{}')
+  aCheck(on, { exitCode: 1, stdout: 'PASS src/a.test.ts', stderr: 'FAIL src/b.test.ts\n  expected 2, got 3' })
+
+  const before = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await before.find({ type: 'Text', text: /^npm test/ }))?.text).toBe('npm test (not run yet)')
+  expect(await before.find({ type: 'Text', text: '○' })).toBeDefined()
+  await before.unmount()
+
+  expect((await command.run($, 'run')).text).toBe('✗ npm test failed (exit 1).\nPASS src/a.test.ts\nFAIL src/b.test.ts\n  expected 2, got 3')
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: '✗' }))?.props).toMatchObject({ color: 'error' })
+    expect((await ui.find({ type: 'Text', text: /^npm test/ }))?.text).toBe('npm test (failed (exit 1) Oct 31, 12:00)')
+    expect((await ui.find({ type: 'Text', text: 'FAIL src/b.test.ts' }))?.props).toMatchObject({ mono: true })
+    await ui.unmount()
+  }
+})
+
+test('a file Claude changes makes the Done check due, and the turn that changed it runs it', async ($, on) => {
+  const saved = new Map<string, unknown>([
+    ['tracker', stored({ ...SAMPLE, check: { command: 'npm test', last: { passed: true, exitCode: 0, at: '2026-10-31T10:00:00.000Z', ms: 900, tail: '' } } })],
+  ])
+  const turn = aTurn(on, saved, '{}')
+  const ran = aCheck(on, { exitCode: 1, stderr: 'FAIL' })
+  on('tool.call', () => ({ result: {} }))
+
+  // A shell command doesn't count: only Claude's own file edits do.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(trackerIn(saved).check?.stale).toBeUndefined()
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/a.ts', old_string: 'a', new_string: 'b' })
+  expect(trackerIn(saved).check?.stale).toBe(true)
+  const due = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await due.find({ type: 'Text', text: /^npm test/ }))?.text).toMatch(/; files changed since\)$/)
+  await due.unmount()
+
+  await turn.end($)
+  await until(() => trackerIn(saved).check?.last?.passed === false)
+  expect(ran).toHaveLength(1)
+  // The run settles it: no longer due.
+  expect(trackerIn(saved).check).toMatchObject({ command: 'npm test', last: { passed: false, exitCode: 1, tail: 'FAIL' } })
+  expect(trackerIn(saved).check?.stale).toBeUndefined()
+})
+
+test('a turn that changed no files leaves the Done check alone', async ($, on) => {
+  const saved = new Map<string, unknown>([['tracker', stored({ ...SAMPLE, check: { command: 'npm test' } })]])
+  const ran = aCheck(on, { exitCode: 0 })
+  await endTurn($, on, saved, '{}')
+  await flush()
+  expect(ran).toHaveLength(0)
+})
+
+test('the Done check runs through the person’s login shell, keeps the last lines, and says when it timed out', () => {
+  expect(shellArgv('/bin/zsh', 'npm test')).toEqual(['/bin/zsh', '-lc', 'npm test'])
+  expect(shellArgv('/usr/local/bin/bash', 'pytest -q')).toEqual(['/usr/local/bin/bash', '-lc', 'pytest -q'])
+  expect(shellArgv('/usr/bin/fish', 'npm test')).toEqual(['/bin/sh', '-c', 'npm test'])
+  expect(shellArgv(undefined, 'npm test')).toEqual(['/bin/sh', '-c', 'npm test'])
+
+  const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n')
+  expect(tailOf(long, '').split('\n')).toEqual(Array.from({ length: 20 }, (_, i) => `line ${i + 11}`))
+  expect(tailOf('out\n', 'err\n')).toBe('out\nerr')
+
+  const at = new Date(2026, 10, 30, 14, 5).getTime()
+  const timedOut = runFailed('timed out', at, 300_000)
+  expect(timedOut).toMatchObject({ passed: false, exitCode: null, timedOut: true, tail: '' })
+  expect(checkState({ command: 'npm test', last: timedOut }, false)).toBe('timed out after 5m 0s, Nov 30, 14:05')
+  const missing = runFailed('spawn nope ENOENT', at, 20)
+  expect(missing.timedOut).toBeUndefined()
+  expect(checkState({ command: 'nope', last: missing }, false)).toBe("couldn't run, Nov 30, 14:05")
+  expect(runSummary('nope', missing)).toBe("✗ nope couldn't run.\nspawn nope ENOENT")
+  expect(checkState({ command: 'npm test' }, true)).toBe('running')
+  expect(checkMark({ command: 'npm test' }, true)).toBe('…')
+})
+
+test('a new command forgets the old result; a result for a command since replaced is dropped', () => {
+  const run = { passed: true, exitCode: 0, at: '2026-11-30T19:05:00.000Z', ms: 10, tail: '' }
+  const t: Tracker = { ...SAMPLE, check: { command: 'npm test', last: run } }
+  expect(setCheck(t, '  npm test ')).toBe(t)
+  expect(setCheck(t, 'pytest -q').check).toEqual({ command: 'pytest -q' })
+  expect(setCheck(t, '').check).toBeUndefined()
+  expect(recordRun(setCheck(t, 'pytest -q'), 'npm test', run).check).toEqual({ command: 'pytest -q' })
+  expect(markStale(markStale(t)).check).toEqual({ command: 'npm test', last: run, stale: true })
+  // No check, nothing to make due.
+  expect(markStale(SAMPLE)).toBe(SAMPLE)
+})
+
+test("Claude reads the Done check's command in its brief, not its result; the post-mortem and PR description report the result", () => {
+  const t: Tracker = {
+    ...SAMPLE,
+    doneWhen: 'The tests pass',
+    check: { command: 'npm test', last: { passed: false, exitCode: 1, at: '2026-11-30T19:05:00.000Z', ms: 10, tail: 'FAIL' }, stale: true },
+  }
+  const brief = briefSection(t) ?? ''
+  expect(brief).toContain('Done check: `npm test` must pass (exit 0) before the work counts as done.')
+  expect(brief).not.toContain('FAIL')
+  // A check alone is enough for the section.
+  expect(briefSection({ ...SAMPLE, check: { command: 'npm test' } })).toContain('Done check: `npm test`')
+
+  const report = postmortemRequest(t, '/tmp/pm.html')
+  expect(report).toContain('If the tracker has a Done check (check), Done is met only if its command passes.')
+  expect(report).toContain('"command": "npm test"')
+  expect(report).toContain('"stale": true')
+  // The brief's ask for Done mentions the command.
+  expect(askNote(['doneWhen'])).toContain('/tracker check <command>')
+})
+
+test('a saved Done check that is not one is dropped, the tracker kept; carry-over brings the command, not its result', () => {
+  const file = (check: unknown) =>
+    JSON.stringify({ version: 1, conversation: 'c', savedAt: 's', isClosed: false, tracker: { ...SAMPLE, check } })
+  expect(decode(file({ command: 'npm test' }))?.tracker.check).toEqual({ command: 'npm test' })
+  expect(decode(file({ command: '' }))?.tracker.check).toBeUndefined()
+  expect(decode(file('npm test'))?.tracker).toMatchObject({ actions: SAMPLE.actions })
+  expect(decode(file('npm test'))?.tracker.check).toBeUndefined()
+
+  const earlier: Tracker = { ...SAMPLE, check: { command: 'npm test', last: { passed: true, exitCode: 0, at: 'x', ms: 1, tail: '' } } }
+  const empty: Tracker = { actions: [], questions: [], decisions: [] }
+  expect(carryOver(empty, earlier, 'conv-0').tracker.check).toEqual({ command: 'npm test' })
+  // One already set here stands.
+  expect(carryOver({ ...empty, check: { command: 'pytest' } }, earlier, 'conv-0').tracker.check).toEqual({ command: 'pytest' })
 })

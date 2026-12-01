@@ -1,11 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { ActionItem, BranchRef, CarryOffer, Decision, Entry, Framing, Kind, Question, Rule, Side, Sidequest, Tracker } from '../types'
+import type { ActionItem, BranchRef, CarryOffer, CheckRun, Decision, Entry, Framing, Kind, Question, Rule, Side, Sidequest, Tracker } from '../types'
 import { askNote, BRIEF, BRIEF_LABEL, BRIEF_SECTION, briefSection, markAsked, postmortemRequest, prRequest, unasked } from './brief'
 import { branchKey, branchOf, carryOver, copyFromGit, GIT_BRANCH, GIT_DEFAULT, GIT_WHERE, latestOffer, sameBranch } from './branch'
 import type { WorkingCopy } from './branch'
-import { add, dismiss, edit, find, frame, onSide, restore, toggle, toggleSide } from './edits'
+import { CHECK_TIMEOUT_MS, checkMark, checkState, markStale, recordRun, runFailed, runFrom, runSummary, setCheck, shellArgv } from './check'
+import { add, dismiss, edit, find, frame, HELPER, onSide, restore, toggle, toggleSide } from './edits'
 import { editLine, ENTRY_SYSTEM, entryPrompt, parseEntry } from './entry'
 import {
   addRule,
@@ -16,6 +17,7 @@ import {
   dismissRule,
   findRule,
   isChecked,
+  isFileEdit,
   matchCall,
   parseRules,
   proposal,
@@ -67,8 +69,11 @@ const loadedFor = atom({ plugin: 'conversation-tracker', key: 'loadedFor' } as c
 // the rest stay folded away, as every section starts.
 const shownDone = atom({ plugin: 'conversation-tracker', key: 'shownDone' } as const, [])
 
-// The helper agents whose trackers are open in the pane, by agent id.
-const openSides = atom({ plugin: 'conversation-tracker', key: 'openSides' } as const, [])
+// Each helper agent's task as it started, by agent id: its tracker's title.
+const agentTasks = atom({ plugin: 'conversation-tracker', key: 'agentTasks' } as const, {})
+
+// True while the Done check runs: the pane says so, and no second run starts.
+const checking = atom({ plugin: 'conversation-tracker', key: 'checking' } as const, false)
 
 // Whether the Dismissed group at the bottom of the pane is open.
 const showDismissed = atom({ plugin: 'conversation-tracker', key: 'showDismissed' } as const, false)
@@ -110,7 +115,7 @@ function asText(t: Tracker): string {
   const kept = <T extends { dismissed?: true }>(items: T[]) => items.filter(item => item.dismissed !== true)
   const line = (mark: string, text: string, meta: string | undefined, id: string) =>
     `${mark} ${text}${meta === undefined ? '' : ` (${meta})`} [${id}]`
-  const section = (title: string, rows: string[]) => (rows.length === 0 ? [] : ['', `${title} (${rows.length})`, ...rows])
+  const section = (title: string, rows: string[], count = rows.length) => (rows.length === 0 ? [] : ['', `${title} (${count})`, ...rows])
   const finishedLast = <T extends { status: string }>(items: T[]) => [
     ...items.filter(item => item.status === 'open'),
     ...items.filter(item => item.status !== 'open'),
@@ -123,7 +128,11 @@ function asText(t: Tracker): string {
   return [
     t.title ?? 'Untitled conversation',
     `Goal: ${t.goal ?? 'not clear yet'}`,
-    ...BRIEF.flatMap(part => [`${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`, ...(part === 'guardrails' ? checks : [])]),
+    ...BRIEF.flatMap(part => [
+      `${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`,
+      ...(part === 'guardrails' ? checks : []),
+      ...(part === 'doneWhen' && t.check !== undefined ? [`  ${checkMark(t.check, false)} ${t.check.command} (${checkState(t.check, false)})`] : []),
+    ]),
     ...(t.branch === undefined ? [] : [`Branch: ${t.branch.name}`]),
     ...section(
       'Action items',
@@ -145,17 +154,45 @@ function asText(t: Tracker): string {
         line(item.status === 'done' ? '☑' : '☐', item.text, sidequestMeta(item), item.id),
       ),
     ),
-    ...section(
-      'Helper agents',
-      (t.side ?? []).map(side => {
-        const open = [...side.tracker.actions, ...side.tracker.questions, ...(side.tracker.sidequests ?? [])].filter(
-          item => item.status === 'open',
-        ).length
+    ...(() => {
+      const sides = shownSides(t)
+      const rows = sides.flatMap((side, index) => {
+        const s = side.tracker
+        const label = sideLabel(side, index, sides.length)
+        const indent = label === undefined ? '' : '  '
+        const item = (mark: string, text: string, meta: string | undefined) => `${indent}${mark} ${text}${meta === undefined ? '' : ` (${meta})`}`
 
-        return `${side.title} (${open} open)`
-      }),
-    ),
+        return [
+          ...(label === undefined ? [] : [`${label}:`]),
+          ...finishedLast(s.actions).map(one => item(one.status === 'done' ? '☑' : '☐', one.text, actionMeta(one))),
+          ...finishedLast(s.questions).map(one => item(one.status === 'resolved' ? '✓' : '?', one.text, questionMeta(one))),
+          ...s.decisions.map(one => item(`${shortDate(one.decidedOn)}:`, one.text, one.reason)),
+          ...finishedLast(s.sidequests ?? []).map(one => item(one.status === 'done' ? '☑' : '☐', one.text, sidequestMeta(one))),
+        ]
+      })
+
+      return section('Helper agents', rows, sides.reduce((total, side) => total + sideSize(side.tracker), 0))
+    })(),
   ].join('\n')
+}
+
+// How many items a helper agent's tracker holds.
+function sideSize(s: Tracker): number {
+  return s.actions.length + s.questions.length + s.decisions.length + (s.sidequests ?? []).length
+}
+
+// The helper agents with anything tracked.
+function shownSides(t: Tracker): Side[] {
+  return (t.side ?? []).filter(side => sideSize(side.tracker) > 0)
+}
+
+// The name over a helper agent's items: its task, or, where that isn't known,
+// a number when there are several; none for a lone one, under a heading that
+// already says Helper agents.
+function sideLabel(side: Side, index: number, count: number): string | undefined {
+  if (side.title !== '' && side.title !== HELPER) return side.title
+
+  return count > 1 ? `${HELPER} ${index + 1}` : undefined
 }
 
 // A guardrail check's note: the guardrail it comes from, and how many of
@@ -534,6 +571,7 @@ const FRAME = /^(title|goal|task|guardrails|done)\b\s*([\s\S]*)$/i
 const SET_ASIDE = /^(dismiss|restore)\s+([aqdsr]\d+)\s*$/i
 const RULE_ADD = /^rule\s+(path|only|inside|command)\s+([\s\S]+)$/i
 const RULE_SWITCH = /^rule\s+(on|off)\s+(r\d+)\s*$/i
+const CHECK = /^check\b\s*([\s\S]*)$/i
 const RULE_USAGE =
   'Use /tracker rule path <glob> to have Claude ask before editing matching files, /tracker rule only <folder> to have it ask before editing anything outside that folder, /tracker rule command <words> to have it ask before running matching commands, /tracker rule on <id> or off <id>, and /tracker rules to list them.'
 const SECTION: Record<Kind, string> = {
@@ -543,7 +581,7 @@ const SECTION: Record<Kind, string> = {
   sidequest: 'Sidequests',
 }
 const USAGE =
-  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, /tracker rule path <glob>, rule only <folder> or rule command <words> (guardrail checks; /tracker rules lists them), /tracker carry (bring over an earlier conversation\'s open work on this branch), /tracker pr (a pull request description), or /tracker postmortem. Type each on its own.'
+  'Use /tracker to show or hide the tracker, /tracker show to print it, /tracker scan to fill it from earlier messages, /tracker add action: <item> (or question:, decision:, sidequest:), /tracker edit <id> <words>, /tracker dismiss <id> or restore <id>, /tracker title, goal, task, guardrails or done <words>, /tracker check <command> (a command Done needs to pass; /tracker run runs it), /tracker rule path <glob>, rule only <folder> or rule command <words> (guardrail checks; /tracker rules lists them), /tracker carry (bring over an earlier conversation\'s open work on this branch), /tracker pr (a pull request description), or /tracker postmortem. Type each on its own.'
 
 // Reads what the person typed into an item's fields (owner, due date, reason)
 // with the same model as the updater; the words as typed if that fails.
@@ -723,7 +761,10 @@ async function scanned($: EngineInterface): Promise<string> {
 // replies), into that agent's side tracker, titled with its task. Quiet on
 // the status line unless it fails.
 async function runSideUpdater($: EngineInterface, agent: string, exchange: string): Promise<void> {
-  const title = (await $.agent.list()).find(one => one.id === agent)?.description ?? 'Helper agent'
+  // The task noted as the agent started; the engine's list, while it still
+  // has the agent; else the stand-in.
+  const listed = (await $.agent.list()).find(one => one.id === agent)?.description ?? ''
+  const title = (await read($, agentTasks))[agent] ?? (listed.trim() === '' ? HELPER : listed.trim())
   const now = await $.clock.now()
   const before = (await read($, tracker)).side?.find(side => side.agent === agent)?.tracker ?? EMPTY
   const reply = await $.model.complete({
@@ -741,6 +782,29 @@ async function runSideUpdater($: EngineInterface, agent: string, exchange: strin
     return
   }
   await changeTracker($, t => onSide(t ?? EMPTY, agent, title, side => applyChanges(side, changes, isoDay(now))))
+}
+
+// Runs the Done check in the project's folder, through the person's shell,
+// and keeps the result. Undefined when there's no check, or one is running.
+async function runCheck($: EngineInterface): Promise<{ command: string; run: CheckRun } | undefined> {
+  const check = (await read($, tracker)).check
+  if (check === undefined || (await read($, checking))) return undefined
+  await update($, checking, () => true)
+  const command = check.command
+  const start = await $.clock.now()
+  let run: CheckRun
+  try {
+    const argv = shellArgv(await $.env.get('SHELL'), command)
+    const done = await $.process.run(argv, { cwd: await $.session.root(), timeoutMs: CHECK_TIMEOUT_MS })
+    run = runFrom(done.exitCode, done.stdout, done.stderr, start, (await $.clock.now()) - start)
+  } catch (error) {
+    run = runFailed(error instanceof Error ? error.message : String(error), start, (await $.clock.now()) - start)
+  } finally {
+    await update($, checking, () => false)
+  }
+  await changeTracker($, now => recordRun(now ?? EMPTY, command, run))
+
+  return { command, run }
 }
 
 // Nothing to report yet: no title and no items.
@@ -828,6 +892,39 @@ export const register: Register = on => {
     }
   })
 
+  // A helper agent's task, noted as it starts: the engine stops listing an
+  // agent soon after it ends, before its tracker's update may run.
+  on('agent.spawn', async ($, e, next) => {
+    const started = await next(e)
+    const task = e.description.trim()
+    if ('agentId' in started && started.agentId !== undefined && task !== '') {
+      const id = started.agentId
+      try {
+        // The latest few dozen are plenty for one conversation.
+        await update($, agentTasks, now => ({ ...Object.fromEntries(Object.entries(now ?? {}).slice(-49)), [id]: task }))
+      } catch {
+        // The agent has started either way; its tracker falls back to the engine's list.
+      }
+    }
+
+    return started
+  })
+
+  // A file Claude (or a helper agent) changed: the Done check is due again.
+  on('tool.call', async ($, e, next) => {
+    const result = await next(e)
+    const isRefused = 'deny' in result && typeof result.deny === 'string'
+    if (!isFileEdit(e.tool) || isRefused || result.isError === true) return result
+    try {
+      const check = (await read($, tracker)).check
+      if (check !== undefined && check.stale !== true) await changeTracker($, now => markStale(now ?? EMPTY))
+    } catch {
+      // The edit stands either way.
+    }
+
+    return result
+  })
+
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && e.reason === 'answer') {
       // A checkout during the turn moves the conversation to another branch.
@@ -835,6 +932,8 @@ export const register: Register = on => {
         .then(() => noteBranch($))
         .then(changed => (changed ? refreshOffer($) : undefined))
         .catch(() => undefined)
+      // The turn changed files: run the Done check, in the background.
+      if ((await read($, tracker)).check?.stale === true) runCheck($).catch(() => undefined)
       const messages = await $.session.messages()
       // The post-mortem's own exchange adds nothing.
       const exchange = 'deny' in messages || isPostmortemTurn(messages) ? undefined : latestExchange(messages, e.answer)
@@ -947,6 +1046,24 @@ export const register: Register = on => {
       }
     }
     if (/^rule\b/i.test(typed)) return { text: RULE_USAGE }
+
+    const settingCheck = typed.match(CHECK)
+    if (settingCheck !== null) {
+      const command = (settingCheck[1] ?? '').trim()
+      await changeTracker($, now => setCheck(now ?? EMPTY, command))
+      if (command === '') return { text: 'Cleared the Done check.' }
+      // The first run starts now, in the background; the pane shows it.
+      runCheck($).catch(() => undefined)
+
+      return { text: `Done check set: ${command}. Running it now in the project folder; it runs again after any turn that changes files, and /tracker run runs it on demand.` }
+    }
+    if (/^run$/i.test(typed)) {
+      const t = await read($, tracker)
+      if (t.check === undefined) return { text: 'No Done check yet. /tracker check <command> sets one, such as /tracker check npm test.' }
+      const result = await runCheck($)
+
+      return { text: result === undefined ? `${t.check.command} is already running.` : runSummary(result.command, result.run) }
+    }
 
     if (settingAside !== null) {
       const verb = settingAside[1]?.toLowerCase()
@@ -1239,22 +1356,17 @@ export const register: Register = on => {
             ]),
       ]
     }
-    const shownSides = await read($, openSides)
-    const sides = (t.side ?? []).filter(side => {
-      const s = side.tracker
+    const sides = shownSides(t)
 
-      return s.actions.length + s.questions.length + s.decisions.length + (s.sidequests ?? []).length > 0
-    })
-
-    // One helper agent's tracker: a line with its task and what's open, which
-    // opens to its items. Its checkboxes tick its own items; the rest reads.
-    const sideGroup = (side: Side) => {
+    // One helper agent's items, straight under the heading: its open items and
+    // decisions, then its finished items folded under a Completed line, as in
+    // the sections above. Named by its task where that's known, or numbered
+    // among several. Its checkboxes tick its own items; the rest reads.
+    const sideGroup = (side: Side, index: number) => {
       const s = side.tracker
-      const isOpen = shownSides.includes(side.agent)
-      const open =
-        s.actions.filter(item => item.status === 'open').length +
-        s.questions.filter(item => item.status === 'open').length +
-        (s.sidequests ?? []).filter(item => item.status === 'open').length
+      const label = sideLabel(side, index, sides.length)
+      const foldKey = `side:${side.agent}`
+      const isFolded = !openedDone.includes(foldKey)
       const tick = (id: string, isDone: boolean) => (
         <Button
           key={`side-tick:${side.agent}:${id}`}
@@ -1267,42 +1379,50 @@ export const register: Register = on => {
           }}
         />
       )
-      const line = (mark: RenderChildren, body: RenderChildren) => (
-        <Box flexDirection="row" gap={1}>
+      const line = (key: string, mark: RenderChildren, body: RenderChildren) => (
+        <Box key={`side-row:${side.agent}:${key}`} flexDirection="row" gap={1}>
           {mark}
           <Box flexShrink={1}>{body}</Box>
         </Box>
       )
+      const actionLine = (item: ActionItem) =>
+        line(item.id, tick(item.id, item.status === 'done'), words(item.status === 'done', item.text, actionMeta(item)))
+      const questionLine = (item: Question) =>
+        line(
+          item.id,
+          <Text dimColor={item.status === 'resolved'}>{item.status === 'resolved' ? '✓' : '?'}</Text>,
+          words(item.status === 'resolved', item.text, questionMeta(item)),
+        )
+      const sidequestLine = (item: Sidequest) =>
+        line(item.id, tick(item.id, item.status === 'done'), words(item.status === 'done', item.text, sidequestMeta(item)))
+      const isOpen = (item: { status: string }) => item.status === 'open'
+      const finished = [
+        ...s.actions.filter(item => !isOpen(item)).map(actionLine),
+        ...s.questions.filter(item => !isOpen(item)).map(questionLine),
+        ...(s.sidequests ?? []).filter(item => !isOpen(item)).map(sidequestLine),
+      ]
 
       return (
-        <Box flexDirection="column">
-          <Button
-            key={`side:${side.agent}`}
-            label={`${isOpen ? '▾' : '▸'} ${side.title} (${open} open)`}
-            plain
-            onPress={() =>
-              update($, openSides, now =>
-                (now ?? []).includes(side.agent) ? (now ?? []).filter(id => id !== side.agent) : [...(now ?? []), side.agent],
-              )
-            }
-          />
-          {isOpen ? (
-            <Box flexDirection="column" marginLeft={2}>
-              {openFirst(s.actions, item => item.status === 'open', item => item.doneOn ?? '').map(item =>
-                line(tick(item.id, item.status === 'done'), words(item.status === 'done', item.text, actionMeta(item))),
-              )}
-              {openFirst(s.questions, item => item.status === 'open', item => item.resolvedOn ?? '').map(item =>
-                line(
-                  <Text dimColor={item.status === 'resolved'}>{item.status === 'resolved' ? '✓' : '?'}</Text>,
-                  words(item.status === 'resolved', item.text, questionMeta(item)),
-                ),
-              )}
-              {s.decisions.map(item => line(<Text dimColor>·</Text>, words(false, item.text, item.reason, `${shortDate(item.decidedOn)}:`)))}
-              {openFirst(s.sidequests ?? [], item => item.status === 'open', item => item.doneOn ?? '').map(item =>
-                line(tick(item.id, item.status === 'done'), words(item.status === 'done', item.text, sidequestMeta(item))),
-              )}
-            </Box>
-          ) : null}
+        <Box key={`side-group:${side.agent}`} flexDirection="column" marginTop={index === 0 ? 0 : 1}>
+          {label === undefined ? null : <Text dimColor>{label}</Text>}
+          <Box flexDirection="column" marginLeft={label === undefined ? 0 : 2}>
+            {s.actions.filter(isOpen).map(actionLine)}
+            {s.questions.filter(isOpen).map(questionLine)}
+            {(s.sidequests ?? []).filter(isOpen).map(sidequestLine)}
+            {s.decisions.map(item => line(item.id, <Text dimColor>·</Text>, words(false, item.text, item.reason, `${shortDate(item.decidedOn)}:`)))}
+            {finished.length === 0 ? null : (
+              <Button
+                key={`done:side:${side.agent}`}
+                label={`${isFolded ? '▸' : '▾'} Completed (${finished.length})`}
+                plain
+                dimColor
+                onPress={() =>
+                  update($, shownDone, now => (isFolded ? [...(now ?? []), foldKey] : (now ?? []).filter(one => one !== foldKey)))
+                }
+              />
+            )}
+            {isFolded ? null : finished}
+          </Box>
         </Box>
       )
     }
@@ -1378,21 +1498,82 @@ export const register: Register = on => {
     const dismissedRules = (t.rules ?? []).filter(rule => rule.dismissed === true)
     const dismissedCount = dismissed.length + dismissedRules.length
 
+    // The Done check, under the Done line: its mark (✓ passed, ✗ failed,
+    // ○ not run, … running), the command and how it last went, a Run button,
+    // an ✎ while the pointer is over it, and a failure's last lines.
+    const isChecking = await read($, checking)
+    const check = t.check
+    const failedTail =
+      check?.last === undefined || check.last.passed || isChecking ? [] : check.last.tail.split('\n').filter(one => one.trim() !== '').slice(-6)
+    const checkBlock =
+      check === undefined ? null : (
+        <Box key="check" flexDirection="column" marginLeft={2}>
+          <Box flexDirection="row" gap={1}>
+            <Text
+              color={isChecking || check.last === undefined ? undefined : check.last.passed ? 'success' : 'error'}
+              dimColor={isChecking || check.last === undefined}
+            >
+              {checkMark(check, isChecking)}
+            </Text>
+            <Box flexShrink={1}>
+              <Text>
+                <Text mono>{check.command}</Text>
+                <Text dimColor> ({checkState(check, isChecking)})</Text>
+              </Text>
+            </Box>
+            {isChecking ? null : (
+              <Button
+                key="check-run"
+                label="Run"
+                plain
+                dimColor
+                onPress={() => {
+                  runCheck($).catch(() => undefined)
+                }}
+              />
+            )}
+            <Box width={2} flexShrink={0}>
+              <Box display="none" hover={{ display: 'flex' }}>
+                <Button key="check-edit" label="✎" plain dimColor onPress={() => startCommand($, `/tracker check ${check.command}`)} />
+              </Box>
+            </Box>
+          </Box>
+          {failedTail.length === 0 ? null : (
+            <Box key="check-tail" flexDirection="column" marginLeft={2}>
+              {failedTail.map(one => (
+                <Text dimColor mono wrap="truncate-end">
+                  {one}
+                </Text>
+              ))}
+            </Box>
+          )}
+        </Box>
+      )
+
     return (
       <Box flexDirection="column">
-        {framing(
-          'title',
-          t.title === undefined ? (
-            <Text dimColor bold size="heading">
-              Untitled conversation
-            </Text>
-          ) : (
-            <Text bold size="heading">
-              {t.title}
-            </Text>
-          ),
-          t.title,
-        )}
+        {/* Hide closes the pane as /tracker does, so "Show tracker" then waits
+            above the message box. The desktop app's own ✕ and its side-panel
+            toggle don't always reach the mod: the toggle never tells the engine,
+            so with it the tracker can't know the pane is out of sight. */}
+        <Box key="top" flexDirection="row" gap={1}>
+          <Box flexGrow={1} flexShrink={1}>
+            {framing(
+              'title',
+              t.title === undefined ? (
+                <Text dimColor bold size="heading">
+                  Untitled conversation
+                </Text>
+              ) : (
+                <Text bold size="heading">
+                  {t.title}
+                </Text>
+              ),
+              t.title,
+            )}
+          </Box>
+          <Button key="hide" label="Hide" plain dimColor onPress={() => closePane($)} />
+        </Box>
         {framing(
           'goal',
           <Text dimColor>
@@ -1409,6 +1590,7 @@ export const register: Register = on => {
             t[part],
           ),
           ...(part === 'guardrails' && rulesBlock !== null ? [rulesBlock] : []),
+          ...(part === 'doneWhen' && checkBlock !== null ? [checkBlock] : []),
         ])}
         {status === null ? null : (
           <Box key="status" marginTop={1}>
@@ -1449,7 +1631,7 @@ export const register: Register = on => {
         )}
         {sides.length === 0 ? null : (
           <Box flexDirection="column" marginTop={1}>
-            <Text bold>{`Helper agents (${sides.length})`}</Text>
+            <Text bold>{`Helper agents (${sides.reduce((total, side) => total + sideSize(side.tracker), 0)})`}</Text>
             {sides.map(sideGroup)}
           </Box>
         )}

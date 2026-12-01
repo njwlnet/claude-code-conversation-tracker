@@ -31,12 +31,16 @@ export function decode(text: string): Saved | undefined {
   if (!isList(t.actions) || !isList(t.questions) || !isList(t.decisions)) return undefined
   if (t.sidequests !== undefined && !isList(t.sidequests)) return undefined
   if (t.rules !== undefined && !isList(t.rules)) return undefined
+  // A Done check that isn't one is dropped, the rest of the tracker kept.
+  const check = t.check as Record<string, unknown> | undefined
+  const isCheck = typeof check === 'object' && check !== null && typeof check.command === 'string' && check.command !== ''
+  const { check: _, ...rest } = t
 
   return {
     version: 1,
     conversation: typeof body.conversation === 'string' ? body.conversation : '',
     savedAt: typeof body.savedAt === 'string' ? body.savedAt : '',
     isClosed: body.isClosed === true,
-    tracker: t as Tracker,
+    tracker: (isCheck ? t : rest) as Tracker,
   }
 }

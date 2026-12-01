@@ -141,6 +141,11 @@ function field(input: unknown, name: string): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+// Whether the tool writes a file: Claude's own file edits, not the shell.
+export function isFileEdit(tool: string): boolean {
+  return FILE_ARG[tool] !== undefined
+}
+
 // Whether the call is one a check reads at all: a file edit or a shell command.
 export function isChecked(tool: string): boolean {
   return tool === 'Bash' || FILE_ARG[tool] !== undefined

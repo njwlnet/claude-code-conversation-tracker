@@ -124,11 +124,17 @@ export function edit(t: Tracker, id: string, entry: Entry): Tracker {
 
 // A change to one helper agent's tracker, by the agent's id; the side
 // tracker is made, titled, when the agent first has one.
+// A helper agent's tracker title when its task isn't known.
+export const HELPER = 'Helper agent'
+
 export function onSide(t: Tracker, agent: string, title: string, change: (side: Tracker) => Tracker): Tracker {
   const sides = t.side ?? []
   const found = sides.find(side => side.agent === agent)
   const before = found?.tracker ?? { actions: [], questions: [], decisions: [] }
-  const side = { agent, title: found?.title ?? title, tracker: change(before) }
+  // A real task name replaces the stand-in an earlier update had to use.
+  const isNamed = title !== '' && title !== HELPER
+  const kept = found?.title ?? (title === '' ? HELPER : title)
+  const side = { agent, title: isNamed ? title : kept, tracker: change(before) }
 
   return { ...t, side: found === undefined ? [...sides, side] : sides.map(one => (one.agent === agent ? side : one)) }
 }

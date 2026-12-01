@@ -95,6 +95,23 @@ export type CarryOffer = {
   hasBrief: boolean
 }
 
+// One run of the Done check: whether it passed (exit code 0), when, how long
+// it took, and the last lines it wrote. `exitCode` is null when it timed out
+// or couldn't start.
+export type CheckRun = {
+  passed: boolean
+  exitCode: number | null
+  timedOut?: true
+  at: string
+  ms: number
+  tail: string
+}
+
+// Done as a command that must pass (`npm test`), set by the person with
+// /tracker check, and its latest run. `stale` once files change after that
+// run (or before any), so a run is due.
+export type DoneCheck = { command: string; last?: CheckRun; stale?: true }
+
 export type Tracker = {
   // What the conversation is about, and what the person wants from it: filled
   // in by the updater once clear, or set by the person; absent until then.
@@ -107,6 +124,9 @@ export type Tracker = {
   task?: string
   guardrails?: string
   doneWhen?: string
+  // The command Done is measured by, and how it last went. Only the person
+  // sets it; the updater never does.
+  check?: DoneCheck
   // The brief's parts Claude has already been asked to find out: each is
   // asked for once in a conversation, never again.
   asked?: Brief[]
@@ -128,6 +148,22 @@ export type Side = { agent: string; title: string; tracker: Tracker }
 
 declare module 'claude-code' {
   interface PluginState {
-    'conversation-tracker': { tracker: Shaped<Tracker>; isClosed: boolean; note: string | null; replyingTo: string | null; showDismissed: boolean; loadedFor: string | null; openSides: string[]; shownDone: Kind[]; offer: CarryOffer | null }
+    'conversation-tracker': {
+      tracker: Shaped<Tracker>
+      isClosed: boolean
+      note: string | null
+      replyingTo: string | null
+      showDismissed: boolean
+      loadedFor: string | null
+      // The sections whose finished items are shown: a Kind, or `side:<agent id>`
+      // for a helper agent's.
+      shownDone: string[]
+      offer: CarryOffer | null
+      // Each helper agent's task as it started (the Agent call's description),
+      // by agent id: the engine stops listing an agent soon after it ends.
+      agentTasks: Record<string, string>
+      // True while the Done check runs.
+      checking: boolean
+    }
   }
 }

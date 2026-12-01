@@ -31,7 +31,8 @@ function listed(parts: readonly string[]): string {
 const MEANING: Record<Brief, string> = {
   task: 'Task (what they want done)',
   guardrails: 'Guardrails (the limits to work within: what not to touch, change, spend or risk)',
-  doneWhen: 'Done (how you will both know the work is finished)',
+  doneWhen:
+    'Done (how you will both know the work is finished; for code, a command that must pass, such as the tests, which they can set with /tracker check <command>)',
 }
 
 export function askNote(parts: readonly Brief[]): string {
@@ -60,7 +61,7 @@ export const BRIEF_SECTION = 'conversation-tracker:brief'
 export function briefSection(t: Tracker): string | undefined {
   const on = (t.rules ?? []).filter(rule => rule.isOn && rule.dismissed !== true)
   const parts = BRIEF.filter(part => (t[part] ?? '') !== '')
-  if (parts.length === 0 && on.length === 0) return undefined
+  if (parts.length === 0 && on.length === 0 && t.check === undefined) return undefined
   const line = (label: string, text: string | undefined) => (text === undefined || text === '' ? [] : [`${label}: ${text}`])
 
   return [
@@ -70,6 +71,14 @@ export function briefSection(t: Tracker): string | undefined {
     ...line('Task', t.task),
     ...line('Guardrails', t.guardrails === undefined ? undefined : `${t.guardrails} (work within these; if a step would cross one, ask the person first)`),
     ...line('Done', t.doneWhen),
+    // The command only, not its latest result: that changes every run, and
+    // this section is meant to stay put for the prompt cache.
+    ...line(
+      'Done check',
+      t.check === undefined
+        ? undefined
+        : `\`${t.check.command}\` must pass (exit 0) before the work counts as done. The tracker runs it in the project folder after turns that change files and shows the result beside the chat; run it yourself before saying the work is done.`,
+    ),
     ...(on.length === 0
       ? []
       : [
@@ -107,6 +116,7 @@ export function postmortemRequest(t: Tracker, fallbackPath: string): string {
     '',
     'Write a post-mortem of this conversation as a web page, from the tracker below and the conversation itself. Cover, in this order:',
     '1. The brief: Goal, Task, Guardrails and Done (doneWhen). For Done, say whether it was met (yes, partly or no) and what shows it. Say where a part was never set. List the guardrail checks (rules) that were on, and how many calls each stopped for approval (hits).',
+    "   If the tracker has a Done check (check), Done is met only if its command passes. Report the command and its latest run (check.last: passed or not, exit code, when). If it never ran, or files changed after that run (check.stale), run the command yourself first and report that result instead. On a failure, quote the lines that show why.",
     '2. What was completed: finished action items and sidequests, with when and how.',
     '3. Decisions made, with their reasons.',
     '4. Questions raised: the ones answered, with the answer, and the ones left unresolved.',
@@ -149,7 +159,7 @@ export function prRequest(
     '1. Summary: what changed and why, in two to four sentences.',
     '2. Changes: the main changes, as bullets.',
     '3. Decisions: each with its reason.',
-    "4. How it was tested: what was actually run or checked, from Done (doneWhen) and the conversation. Say plainly what wasn't tested.",
+    "4. How it was tested: what was actually run or checked, from Done (doneWhen), the Done check's command and latest run (check.last; run it first if it never ran or files changed since, check.stale) and the conversation. Say plainly what wasn't tested.",
     '5. Open questions and follow-ups: unfinished action items, unresolved questions, open sidequests.',
     "Keep it plain and short enough to read in a minute. Leave out anything private that doesn't belong in a pull request.",
     "Show the draft in your reply, with a suggested title. Don't push, create a pull request or edit one until the person says so. Then use gh: create it if the branch has none, else replace its description.",

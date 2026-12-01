@@ -63,7 +63,7 @@ const kept = <T extends { dismissed?: true }>(items: readonly T[] | undefined): 
 // whether it has a brief.
 export function carryable(t: Tracker): { open: number; decisions: number; hasBrief: boolean } {
   const open = [...kept(t.actions), ...kept(t.questions), ...kept(t.sidequests)].filter(item => item.status === 'open').length
-  const hasBrief = [t.task, t.guardrails, t.doneWhen].some(part => part !== undefined && part !== '')
+  const hasBrief = [t.task, t.guardrails, t.doneWhen, t.check?.command].some(part => part !== undefined && part !== '')
 
   return { open, decisions: kept(t.decisions).length, hasBrief }
 }
@@ -160,6 +160,8 @@ export function carryOver(into: Tracker, from: Tracker, fromId: string): { track
       ...fill('task'),
       ...fill('guardrails'),
       ...fill('doneWhen'),
+      // The Done check's command comes too; its result belongs to the earlier run.
+      ...(into.check === undefined && from.check !== undefined ? { check: { command: from.check.command } } : {}),
       ...(takesGuardrails && from.rulesFor !== undefined ? { rulesFor: from.rulesFor } : {}),
       actions,
       questions,
