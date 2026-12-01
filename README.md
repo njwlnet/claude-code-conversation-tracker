@@ -10,23 +10,19 @@ Guardrails: Monthly billing only; leave the database migrations alone
   ● Ask before editing migrations/** (leave the database migrations alone)
 Done: Checkout works end to end in Stripe test mode
 
-5 open · 3 completed · 3 decisions
-
-Action items +
+Action items (4) +
 ☐ Send revised proposal to client (owner: me, due: Nov 7)
 ☐ Set up the Stripe test account (owner: Claude)
-▾ Completed (2)
-☑ Draft pricing page copy (done Oct 30, you finished it)
+▸ Completed (2)
 
-Open questions +
+Open questions (2) +
 ? What is the launch date?
-✓ Who owns the launch email? (done Oct 31, Dana owns it)
+▸ Completed (1)
 
-Decisions +
+Decisions (1) +
 Oct 29: Launch with monthly billing only (simpler to support)
 
-Post-mortem
-[Write post-mortem]
+[PR description] [Post-mortem] [Scan earlier messages]
 ```
 
 ## Install
@@ -53,14 +49,15 @@ Needs Claude Code 2.1.309 or later. Conversations already open pick it up after 
 - **Asks for the brief.** Task (what you want done), Guardrails (the limits to work within) and Done (how you'll both know it's finished) sit under the goal. When one is missing, your next message carries a note only Claude sees, and Claude asks you for it in its reply, once per conversation. Slash commands, scheduled runs and messages from other sessions or plugins never get the note. What you answer, or say unprompted, fills it in.
 - **Keeps the brief in front of Claude.** Once any part of the brief is set, it's added to Claude's system prompt on every request, so it still applies after a long conversation's early messages are summarized away. It changes only when the brief does, so it barely touches the prompt cache.
 - **Guardrail checks.** When the guardrails are set, Claude Sonnet picks out the limits a program can check, and they show under Guardrails as suggestions: file patterns to stay away from (`migrations/**`, `*.lock`), a folder to stay inside ("only touch `src`"), and shell commands (`npm install`, `git push`). When nothing in the guardrails can be checked ("keep the tone friendly"), the pane says so. Click **○** to turn one on. While it's on, a matching file edit or shell command waits for your OK in the permission dialog, with the guardrail as the reason, whatever the permission mode, auto mode included. Where nobody can be asked (`claude -p`, for one) the call is refused. Helper agents' calls are checked too. A check covers Claude's file tools and its shell commands as you write them: it doesn't see a file changed by a script, so Claude is told not to work around one. It's a seatbelt, not a sandbox.
-- **Ticks things off.** When the conversation shows an item is done, it's crossed out with the date and a few words on who did it. A question that gets answered shows the answer.
+- **Ticks things off.** When the conversation shows an item is done, it's crossed out with the date and a few words on who did it. A question that gets answered shows the answer. Finished items fold away under each section's **Completed (N)** line, which starts closed: click it to show them. Each heading counts its items, finished ones included: **Action items (4)**.
 - **Your changes win.** Tick or untick any item. The **+** by a heading, or an item's **✎** (shown when you hover over it), puts a `/tracker` command in the message box for you to finish. What you edit stays as you set it. An item's **✕** moves it to a collapsed Dismissed group, where **Restore** brings it back.
 - **Replies.** Click a question's **?** to start a reply to it in the message box.
 - **Helper agents.** Each helper agent the conversation starts gets its own small tracker under **Helper agents**.
-- **Post-mortem.** **Write post-mortem** at the bottom (or `/tracker postmortem`) sends Claude the tracker and asks for a report page: the brief and whether Done was met, what was completed, decisions, questions answered and left open, what's still open, and side quests worth considering next. It's published as a private Artifact where the session can, or written as one HTML file beside the tracker's saved file.
-- **Per conversation.** Each conversation's tracker is saved to its own file and comes back when you return to it. **Scan earlier messages** (or `/tracker scan`) fills a tracker from a conversation that began before it was installed.
+- **Button bar.** At the bottom, side by side: **PR description** (on a branch), **Post-mortem** (once there's something to report) and **Scan earlier messages**. Each is described below.
+- **Post-mortem.** **Post-mortem** in the button bar (or `/tracker postmortem`) sends Claude the tracker and asks for a report page: the brief and whether Done was met, what was completed, decisions, questions answered and left open, what's still open, and side quests worth considering next. It's published as a private Artifact where the session can, or written as one HTML file beside the tracker's saved file.
+- **Per conversation.** Each conversation's tracker is saved to its own file and comes back when you return to it. **Scan earlier messages** in the button bar (or `/tracker scan`) fills a tracker from a conversation that began before it was installed.
 - **Picks up where the branch left off.** On a git branch of its own (not the default one), a conversation remembers the branch. A new conversation on a branch earlier ones worked on gets an offer, **Earlier on feature/x: 3 open · 2 decisions · brief set**. **Carry over** brings in the latest earlier conversation's open items, decisions, brief and guardrail checks, and **Not now** declines for good. Each conversation keeps its own tracker, so two sessions open on one branch never overwrite each other. Worktrees of one repository count as one.
-- **Pull request description.** On a branch, **Write PR description** (or `/tracker pr`) sends Claude this tracker and the earlier ones on the branch, and asks for a description: summary, changes, decisions, how it was tested, open questions. Claude reads the branch's log and diff, shows you the draft, and creates or edits the pull request only after you say so.
+- **Pull request description.** On a branch, **PR description** in the button bar (or `/tracker pr`) sends Claude this tracker and the earlier ones on the branch, and asks for a description: summary, changes, decisions, how it was tested, open questions. Claude reads the branch's log and diff, shows you the draft, and creates or edits the pull request only after you say so.
 
 ## Commands
 

@@ -126,28 +126,37 @@ function stored(t: Tracker) {
 
 const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
-test('the pane shows the summary and the three sections, on every surface', async ($, on) => {
+// The heading texts of the pane's sections, in order.
+async function headings(ui: { findAll: (query: { type: string; text: RegExp }) => Promise<{ text?: string }[]> }): Promise<(string | undefined)[]> {
+  return (await ui.findAll({ type: 'Text', text: /^(Action items|Open questions|Decisions|Sidequests|Helper agents) \(\d+\)$/ })).map(one => one.text)
+}
+
+test('the pane shows each section with its count, finished items folded, and the button bar, on every surface', async ($, on) => {
   seat(on, new Map([['tracker', stored(SAMPLE)]]))
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
 
-    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions')
-    expect(await ui.find({ type: 'Text', text: 'Action items' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Open questions' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'Decisions' })).toBeDefined()
+    expect(await headings(ui)).toEqual(['Action items (5)', 'Open questions (3)', 'Decisions (3)'])
+    // No count summary line any more.
+    expect(await ui.find({ type: 'Text', text: /open ·/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /^Send revised proposal/ }))?.text).toBe(
       'Send revised proposal to client (owner: me, due: Nov 7)',
-    )
-    expect((await ui.find({ type: 'Text', text: /^Draft pricing page copy/ }))?.text).toBe(
-      'Draft pricing page copy (done Oct 30)',
     )
     expect((await ui.find({ type: 'Text', text: /^Oct 29:/ }))?.text).toBe(
       'Oct 29: Launch with monthly billing only (simpler to support)',
     )
-    expect((await ui.find({ type: 'Text', text: /^Stripe or Paddle/ }))?.text).toBe(
-      'Stripe or Paddle for payments? (done Oct 30, Stripe, since the account already exists)',
-    )
+    // Finished items start folded under their Completed line.
+    expect((await ui.find({ key: 'done:action' }))?.text).toBe('▸ Completed (2)')
+    expect((await ui.find({ key: 'done:question' }))?.text).toBe('▸ Completed (1)')
+    expect(await ui.find({ type: 'Text', text: /^Draft pricing page copy/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^Stripe or Paddle/ })).toBeUndefined()
+    // The bar at the bottom: side by side, wrapping where the pane is narrow.
+    expect((await ui.find({ key: 'bar' }))?.props).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap' })
+    expect((await ui.find({ key: 'postmortem' }))?.text).toBe('Post-mortem')
+    expect((await ui.find({ key: 'scan' }))?.text).toBe('Scan earlier messages')
+    // Off a branch, no PR description button.
+    expect(await ui.find({ key: 'pr' })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -155,10 +164,11 @@ test('the pane shows the summary and the three sections, on every surface', asyn
 test('a conversation starts with an empty tracker', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
+  expect(await headings(ui)).toEqual(['Action items (0)', 'Open questions (0)', 'Decisions (0)'])
   expect(await ui.findAll({ type: 'Text', text: 'None yet.' })).toHaveLength(3)
-  // Nothing to report yet, so no Post-mortem section.
+  // Nothing to report yet, so the bar holds only the scan.
   expect(await ui.find({ key: 'postmortem' })).toBeUndefined()
+  expect(await ui.find({ key: 'scan' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -167,7 +177,7 @@ test('a value an earlier version stored is declined', async ($, on) => {
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
+  expect(await headings(ui)).toEqual(['Action items (0)', 'Open questions (0)', 'Decisions (0)'])
   await ui.unmount()
 })
 
@@ -243,7 +253,7 @@ test('after a reply, the updater adds what the exchange settled', async ($, on) 
   expect(prompts[0]).not.toContain('Earlier prompt')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('2 open · 0 completed · 1 decision')
+  expect(await headings(ui)).toEqual(['Action items (1)', 'Open questions (1)', 'Decisions (1)'])
   expect((await ui.find({ type: 'Text', text: /^Send revised proposal/ }))?.text).toBe(
     'Send revised proposal to client (owner: Claude, due: Nov 6)',
   )
@@ -260,7 +270,7 @@ test('a reply the updater cannot read changes nothing and says so', async ($, on
   await endTurn($, on, saved, 'Sorry, I am not sure.')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 0 completed · 0 decisions')
+  expect(await headings(ui)).toEqual(['Action items (0)', 'Open questions (0)', 'Decisions (0)'])
   expect((await ui.find({ type: 'Text', text: /^Couldn't read/ }))?.text).toBe(
     "Couldn't read the update. It will try again after the next reply.",
   )
@@ -324,8 +334,9 @@ test('the updater ticks off finished items and resolves answered questions', asy
 
   expect(prompts[0]).toContain('- action a2 [open, locked] Write release notes')
 
+  saved.set('shownDone', ['action', 'question'])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('0 open · 3 completed · 0 decisions')
+  expect(await headings(ui)).toEqual(['Action items (2)', 'Open questions (1)', 'Decisions (0)'])
   expect((await ui.find({ type: 'Text', text: /^Draft the FAQ/ }))?.text).toBe('Draft the FAQ (done Oct 31, you finished it)')
   expect((await ui.find({ type: 'Text', text: /^Who owns/ }))?.text).toBe(
     'Who owns the launch email? (done Oct 31, Dana owns it)',
@@ -341,7 +352,8 @@ test('the updater ticks off finished items and resolves answered questions', asy
 })
 
 test('unticking a finished item reopens it, on every surface', async ($, on) => {
-  const saved = new Map<string, unknown>()
+  // Finished action items shown, as after a click on their Completed line.
+  const saved = new Map<string, unknown>([['shownDone', ['action']]])
   seat(on, saved)
   mock.clock(on, { now: new Date(2026, 10, 2, 9).getTime() })
 
@@ -394,7 +406,7 @@ function messageBox(on: On, draft: string, takes: boolean) {
 }
 
 test("clicking a question's mark starts a reply to it in the message box", async ($, on) => {
-  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
+  const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)], ['shownDone', ['question']]])
   seat(on, saved)
   const fills = messageBox(on, 'Re: "What is the launch date?" draft so far', true)
 
@@ -493,9 +505,10 @@ test('a sidequest the updater suggests gets its own section, which shows only wh
   mock.clock(on, { now: new Date(2026, 10, 2, 9).getTime() })
 
   const before = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await before.find({ type: 'Text', text: 'Sidequests' })).toBeUndefined()
+  expect(await before.find({ type: 'Text', text: /^Sidequests/ })).toBeUndefined()
   await before.unmount()
 
+  saved.set('shownDone', ['sidequest'])
   saved.set(
     'tracker',
     stored({
@@ -508,8 +521,7 @@ test('a sidequest the updater suggests gets its own section, which shows only wh
   )
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions · 1 sidequest')
-    expect(await ui.find({ type: 'Text', text: 'Sidequests' })).toBeDefined()
+    expect(await headings(ui)).toEqual(['Action items (5)', 'Open questions (3)', 'Decisions (3)', 'Sidequests (2)'])
     expect((await ui.find({ type: 'Text', text: /^Set up a status page/ }))?.text).toBe(
       'Set up a status page (helps support during launch)',
     )
@@ -662,7 +674,7 @@ test("an item's ✕ moves it to a collapsed Dismissed group, where Restore bring
 
   const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // Out of its list and the counts; under a closed Dismissed group.
-  expect((await after.find({ type: 'Text', text: /open ·/ }))?.text).toBe('4 open · 3 completed · 3 decisions')
+  expect(await headings(after)).toEqual(['Action items (5)', 'Open questions (2)', 'Decisions (3)'])
   expect(await after.find({ type: 'Text', text: 'Does the free tier need a seat limit?' })).toBeUndefined()
   expect((await after.find({ key: 'dismissed' }))?.text).toBe('▸ Dismissed (1)')
   await after.press({ key: 'dismissed' })
@@ -944,11 +956,11 @@ test("each helper agent's tracker is a closed line under Helper agents that open
   mock.clock(on, { now: new Date(2026, 10, 2, 9).getTime() })
 
   const closed = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await closed.find({ type: 'Text', text: 'Helper agents' })).toBeDefined()
+  expect(await closed.find({ type: 'Text', text: 'Helper agents (1)' })).toBeDefined()
   expect((await closed.find({ key: 'side:agent-1' }))?.text).toBe('▸ Review the auth code (2 open)')
   // An agent with nothing tracked isn't listed; the main counts leave agents out.
   expect(await closed.find({ key: 'side:agent-2' })).toBeUndefined()
-  expect((await closed.find({ type: 'Text', text: /open ·/ }))?.text).toBe('5 open · 3 completed · 3 decisions')
+  expect(await headings(closed)).toEqual(['Action items (5)', 'Open questions (3)', 'Decisions (3)', 'Helper agents (1)'])
   expect(await closed.find({ type: 'Text', text: /^Fix the token check/ })).toBeUndefined()
   await closed.press({ key: 'side:agent-1' })
   expect(saved.get('openSides')).toEqual(['agent-1'])
@@ -964,29 +976,30 @@ test("each helper agent's tracker is a closed line under Helper agents that open
   await open.unmount()
 })
 
-test("each section's Completed line folds its finished items away and shows them again", async ($, on) => {
+test("each section's Completed line starts folded, shows its finished items, and folds them away again", async ($, on) => {
   const saved = new Map<string, unknown>([['tracker', stored(SAMPLE)]])
   seat(on, saved)
 
-  const shown = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await shown.find({ key: 'done:action' }))?.text).toBe('▾ Completed (2)')
-  expect((await shown.find({ key: 'done:question' }))?.text).toBe('▾ Completed (1)')
-  // No Completed line where nothing can be finished, or nothing is.
-  expect(await shown.find({ key: 'done:decision' })).toBeUndefined()
-  expect(await shown.find({ type: 'Text', text: /^Draft pricing page copy/ })).toBeDefined()
-  await shown.press({ key: 'done:action' })
-  expect(saved.get('hiddenDone')).toEqual(['action'])
-  await shown.unmount()
-
   const folded = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await folded.find({ key: 'done:action' }))?.text).toBe('▸ Completed (2)')
+  expect((await folded.find({ key: 'done:question' }))?.text).toBe('▸ Completed (1)')
+  // No Completed line where nothing can be finished, or nothing is.
+  expect(await folded.find({ key: 'done:decision' })).toBeUndefined()
   expect(await folded.find({ type: 'Text', text: /^Draft pricing page copy/ })).toBeUndefined()
-  // Open items stay; the other sections keep theirs shown.
+  // Open items show.
   expect(await folded.find({ type: 'Text', text: /^Send revised proposal/ })).toBeDefined()
-  expect(await folded.find({ type: 'Text', text: /^Stripe or Paddle/ })).toBeDefined()
   await folded.press({ key: 'done:action' })
-  expect(saved.get('hiddenDone')).toEqual([])
+  expect(saved.get('shownDone')).toEqual(['action'])
   await folded.unmount()
+
+  const shown = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await shown.find({ key: 'done:action' }))?.text).toBe('▾ Completed (2)')
+  expect((await shown.find({ type: 'Text', text: /^Draft pricing page copy/ }))?.text).toBe('Draft pricing page copy (done Oct 30)')
+  // The other sections stay folded.
+  expect(await shown.find({ type: 'Text', text: /^Stripe or Paddle/ })).toBeUndefined()
+  await shown.press({ key: 'done:action' })
+  expect(saved.get('shownDone')).toEqual([])
+  await shown.unmount()
 })
 
 test('the updater fills in a title and goal once, and every merge keeps the rest of the tracker', () => {
@@ -1047,10 +1060,10 @@ test('where no pane can draw (a cloud session), /tracker answers with the tracke
     'Task: not set yet',
     'Guardrails: not set yet',
     'Done: not set yet',
-    '5 open · 3 completed · 3 decisions',
     '',
-    'Action items',
+    'Action items (5)',
     '☐ Send revised proposal to client (owner: me, due: Nov 7) [a1]',
+    '☐ Set up the Stripe test account (owner: Claude) [a2]',
   ])
   expect(said).toContain('☑ Draft pricing page copy (done Oct 30) [a5]')
   expect(said).toContain('✓ Stripe or Paddle for payments? (done Oct 30, Stripe, since the account already exists) [q3]')
@@ -1271,7 +1284,7 @@ test('the Post-mortem button sends Claude the tracker and asks for a report page
   })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: 'Post-mortem' })).toBeDefined()
+  expect((await ui.find({ key: 'postmortem' }))?.text).toBe('Post-mortem')
   await ui.press({ key: 'postmortem' })
   await ui.unmount()
   // It's sent on a timer, once the press has returned.
@@ -1849,7 +1862,7 @@ test("git's answers read as the working copy: a worktree's main copy, the branch
   expect(copyFromGit('', '', '')).toBeNull()
 })
 
-test('the checks, the carry-over offer and the pull request section draw on every surface, the terminal included', async ($, on) => {
+test('the checks, the carry-over offer and the button bar draw on every surface, the terminal included', async ($, on) => {
   const t: Tracker = {
     ...SAMPLE,
     guardrails: "Don't touch migrations",
@@ -1869,9 +1882,10 @@ test('the checks, the carry-over offer and the pull request section draw on ever
     expect((await ui.find({ type: 'Text', text: /^Earlier on/ }))?.text).toBe('Earlier on feature/pricing: 5 open · 3 decisions · brief set')
     expect((await ui.find({ key: 'carry' }))?.text).toBe('Carry over')
     expect((await ui.find({ key: 'carry-no' }))?.text).toBe('Not now')
-    expect(await ui.find({ type: 'Text', text: 'Pull request' })).toBeDefined()
-    expect((await ui.find({ key: 'pr' }))?.text).toBe('Write PR description')
-    expect((await ui.find({ key: 'postmortem' }))?.text).toBe('Write post-mortem')
+    expect((await ui.find({ key: 'bar' }))?.props).toMatchObject({ flexDirection: 'row' })
+    expect((await ui.find({ key: 'pr' }))?.text).toBe('PR description')
+    expect((await ui.find({ key: 'postmortem' }))?.text).toBe('Post-mortem')
+    expect((await ui.find({ key: 'scan' }))?.text).toBe('Scan earlier messages')
     await ui.unmount()
   }
 })

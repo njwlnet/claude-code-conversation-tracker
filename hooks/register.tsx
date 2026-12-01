@@ -63,8 +63,9 @@ const replyingTo = atom({ plugin: 'conversation-tracker', key: 'replyingTo' } as
 // it was loaded for, or null before any was.
 const loadedFor = atom({ plugin: 'conversation-tracker', key: 'loadedFor' } as const, null)
 
-// The sections whose finished items are folded away under their Done line.
-const hiddenDone = atom({ plugin: 'conversation-tracker', key: 'hiddenDone' } as const, [])
+// The sections whose finished items are shown under their Completed line;
+// the rest stay folded away, as every section starts.
+const shownDone = atom({ plugin: 'conversation-tracker', key: 'shownDone' } as const, [])
 
 // The helper agents whose trackers are open in the pane, by agent id.
 const openSides = atom({ plugin: 'conversation-tracker', key: 'openSides' } as const, [])
@@ -72,7 +73,7 @@ const openSides = atom({ plugin: 'conversation-tracker', key: 'openSides' } as c
 // Whether the Dismissed group at the bottom of the pane is open.
 const showDismissed = atom({ plugin: 'conversation-tracker', key: 'showDismissed' } as const, false)
 
-// What the updater is doing, drawn under the summary: null when idle.
+// What the updater is doing, drawn under the brief: null when idle.
 const note = atom({ plugin: 'conversation-tracker', key: 'note' } as const, null)
 
 // An earlier conversation on this branch whose unfinished work the pane
@@ -109,7 +110,7 @@ function asText(t: Tracker): string {
   const kept = <T extends { dismissed?: true }>(items: T[]) => items.filter(item => item.dismissed !== true)
   const line = (mark: string, text: string, meta: string | undefined, id: string) =>
     `${mark} ${text}${meta === undefined ? '' : ` (${meta})`} [${id}]`
-  const section = (title: string, rows: string[]) => (rows.length === 0 ? [] : ['', title, ...rows])
+  const section = (title: string, rows: string[]) => (rows.length === 0 ? [] : ['', `${title} (${rows.length})`, ...rows])
   const finishedLast = <T extends { status: string }>(items: T[]) => [
     ...items.filter(item => item.status === 'open'),
     ...items.filter(item => item.status !== 'open'),
@@ -124,7 +125,6 @@ function asText(t: Tracker): string {
     `Goal: ${t.goal ?? 'not clear yet'}`,
     ...BRIEF.flatMap(part => [`${BRIEF_LABEL[part]}: ${t[part] ?? 'not set yet'}`, ...(part === 'guardrails' ? checks : [])]),
     ...(t.branch === undefined ? [] : [`Branch: ${t.branch.name}`]),
-    summary(t),
     ...section(
       'Action items',
       finishedLast(kept(t.actions)).map(item => line(item.status === 'done' ? '☑' : '☐', item.text, actionMeta(item), item.id)),
@@ -325,7 +325,7 @@ async function setReplyingTo($: EngineInterface, id: string | null): Promise<voi
   $.ui.invalidate('ui.render')
 }
 
-// Shows `text` on the pane's status line, under the summary, for `ms`,
+// Shows `text` on the pane's status line, under the brief, for `ms`,
 // unless something else is put there first. The close runs on `clock.after`,
 // not a `sleep`, which would hold the hook that showed it past its budget.
 let clearing: Timer | undefined
@@ -1194,10 +1194,11 @@ export const register: Register = on => {
         <Box flexShrink={1}>{words(false, item.text, item.reason, `${shortDate(item.decidedOn)}:`)}</Box>,
       ])
 
-    // A section's heading, with a + that starts a /tracker add in the message box.
-    const heading = (kind: Kind) => (
+    // A section's heading with how many items it holds, finished ones
+    // included, and a + that starts a /tracker add in the message box.
+    const heading = (kind: Kind, count: number) => (
       <Box flexDirection="row" gap={1}>
-        <Text bold>{SECTION[kind]}</Text>
+        <Text bold>{`${SECTION[kind]} (${count})`}</Text>
         <Button key={`add:${kind}`} label="+" plain dimColor onPress={() => startCommand($, `/tracker add ${kind}: `)} />
       </Box>
     )
@@ -1211,14 +1212,14 @@ export const register: Register = on => {
       item => item.dismissed === true,
     )
     const isDismissedShown = await read($, showDismissed)
-    const foldedDone = await read($, hiddenDone)
+    const openedDone = await read($, shownDone)
 
     // A section's rows: its open items, then, when any are finished, a
-    // Completed line that folds those away or shows them again.
+    // Completed line, folded until clicked, that shows them or folds them away.
     const sectionRows = <T extends { id: string; status: string }>(kind: Kind, items: T[], draw: (item: T) => RenderChildren) => {
       const open = items.filter(item => item.status === 'open')
       const finished = items.filter(item => item.status !== 'open')
-      const isFolded = foldedDone.includes(kind)
+      const isFolded = !openedDone.includes(kind)
 
       return [
         ...open.map(draw),
@@ -1231,7 +1232,7 @@ export const register: Register = on => {
                 plain
                 dimColor
                 onPress={() =>
-                  update($, hiddenDone, now => (isFolded ? (now ?? []).filter(one => one !== kind) : [...(now ?? []), kind]))
+                  update($, shownDone, now => (isFolded ? [...(now ?? []), kind] : (now ?? []).filter(one => one !== kind)))
                 }
               />,
               ...(isFolded ? [] : finished.map(draw)),
@@ -1409,10 +1410,11 @@ export const register: Register = on => {
           ),
           ...(part === 'guardrails' && rulesBlock !== null ? [rulesBlock] : []),
         ])}
-        <Box marginTop={1}>
-          <Text>{summary(t)}</Text>
-        </Box>
-        {status === null ? null : <Text dimColor>{status}</Text>}
+        {status === null ? null : (
+          <Box key="status" marginTop={1}>
+            <Text dimColor>{status}</Text>
+          </Box>
+        )}
         {carryOffer === null ? null : (
           <Box key="offer" flexDirection="column" marginTop={1}>
             <Text>
@@ -1428,48 +1430,29 @@ export const register: Register = on => {
           </Box>
         )}
         <Box flexDirection="column" marginTop={1}>
-          {heading('action')}
+          {heading('action', actions.length)}
           {actions.length === 0 ? <Text dimColor>None yet.</Text> : sectionRows('action', actions, actionRow)}
         </Box>
         <Box flexDirection="column" marginTop={1}>
-          {heading('question')}
+          {heading('question', questions.length)}
           {questions.length === 0 ? <Text dimColor>None yet.</Text> : sectionRows('question', questions, questionRow)}
         </Box>
         <Box flexDirection="column" marginTop={1}>
-          {heading('decision')}
+          {heading('decision', decisions.length)}
           {decisions.length === 0 ? <Text dimColor>None yet.</Text> : decisions.map(decisionRow)}
         </Box>
         {sidequests.length === 0 ? null : (
           <Box flexDirection="column" marginTop={1}>
-            {heading('sidequest')}
+            {heading('sidequest', sidequests.length)}
             {sectionRows('sidequest', sidequests, sidequestRow)}
           </Box>
         )}
         {sides.length === 0 ? null : (
           <Box flexDirection="column" marginTop={1}>
-            <Text bold>Helper agents</Text>
+            <Text bold>{`Helper agents (${sides.length})`}</Text>
             {sides.map(sideGroup)}
           </Box>
         )}
-        <Box marginTop={1}>
-          <Button
-            key="scan"
-            label="Scan earlier messages"
-            plain
-            dimColor
-            onPress={() => {
-              queue = queue
-                .then(async () => {
-                  await runScan($)
-                })
-                .catch(async (error: unknown) => {
-                  const why = (error instanceof Error ? error.message : String(error)).slice(0, 80)
-                  await flashStatus($, `The scan failed (${why}).`, 15_000)
-                })
-                .catch(() => undefined)
-            }}
-          />
-        </Box>
         {dismissedCount === 0 ? null : (
           <Box flexDirection="column" marginTop={1}>
             <Button
@@ -1513,24 +1496,26 @@ export const register: Register = on => {
               : null}
           </Box>
         )}
-        {t.branch === undefined ? null : (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold>Pull request</Text>
-            <Text dimColor>A description for {t.branch.name}, shown to you as a draft before Claude touches the pull request.</Text>
-            <Box marginTop={1}>
-              <Button key="pr" label="Write PR description" onPress={() => requestPr($)} />
-            </Box>
-          </Box>
-        )}
-        {isEmpty(t) ? null : (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold>Post-mortem</Text>
-            <Text dimColor>A report page of the brief, what got done, and what's left.</Text>
-            <Box marginTop={1}>
-              <Button key="postmortem" label="Write post-mortem" onPress={() => requestPostmortem($)} />
-            </Box>
-          </Box>
-        )}
+        <Box key="bar" flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+          {t.branch === undefined ? null : <Button key="pr" label="PR description" onPress={() => requestPr($)} />}
+          {isEmpty(t) ? null : <Button key="postmortem" label="Post-mortem" onPress={() => requestPostmortem($)} />}
+          {/* The scan, queued behind any update in flight; a failure is said on the status line. */}
+          <Button
+            key="scan"
+            label="Scan earlier messages"
+            onPress={() => {
+              queue = queue
+                .then(async () => {
+                  await runScan($)
+                })
+                .catch(async (error: unknown) => {
+                  const why = (error instanceof Error ? error.message : String(error)).slice(0, 80)
+                  await flashStatus($, `The scan failed (${why}).`, 15_000)
+                })
+                .catch(() => undefined)
+            }}
+          />
+        </Box>
       </Box>
     )
   })

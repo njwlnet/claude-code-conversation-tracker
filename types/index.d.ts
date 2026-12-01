@@ -128,6 +128,6 @@ export type Side = { agent: string; title: string; tracker: Tracker }
 
 declare module 'claude-code' {
   interface PluginState {
-    'conversation-tracker': { tracker: Shaped<Tracker>; isClosed: boolean; note: string | null; replyingTo: string | null; showDismissed: boolean; loadedFor: string | null; openSides: string[]; hiddenDone: Kind[]; offer: CarryOffer | null }
+    'conversation-tracker': { tracker: Shaped<Tracker>; isClosed: boolean; note: string | null; replyingTo: string | null; showDismissed: boolean; loadedFor: string | null; openSides: string[]; shownDone: Kind[]; offer: CarryOffer | null }
   }
 }
