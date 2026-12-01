@@ -1,6 +1,6 @@
 {
   "name": "conversation-tracker",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "A pane beside the chat that tracks each conversation’s brief, action items, open questions and decisions, turns guardrails into checks Claude must get your OK past, runs a Done command (your tests) and shows whether it passes, carries open work over between conversations on a git branch, and on request has Claude write a PR description or a post-mortem",
   "types": "./types/index.d.ts"
 }

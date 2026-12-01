@@ -1221,7 +1221,7 @@ test('once the pane is closed the band offers it back, on every surface', async 
   expect(opened).toEqual(['tracker', 'tracker', 'tracker', 'tracker'])
 })
 
-test("the pane's Hide closes it, and the band then offers it back", async ($, on) => {
+test("Close Tracker, the last button on the bar, closes the pane, and the band then offers it back", async ($, on) => {
   // Bound to this conversation, so the closed mark is saved to its file.
   const saved = new Map<string, unknown>([
     ['tracker', stored(SAMPLE)],
@@ -1236,8 +1236,10 @@ test("the pane's Hide closes it, and the band then offers it back", async ($, on
   })
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await pane.find({ key: 'hide' }))?.props).toMatchObject({ label: 'Hide' })
-  await pane.press({ key: 'hide' })
+  const bar = await pane.find({ key: 'bar' })
+  const labels = ((bar?.children ?? []) as { props?: { label?: unknown } }[]).map(child => child.props?.label)
+  expect(labels.at(-1)).toBe('Close Tracker')
+  await pane.press({ key: 'close' })
   await pane.unmount()
 
   expect(closed).toEqual(['tracker'])

@@ -1552,28 +1552,19 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column">
-        {/* Hide closes the pane as /tracker does, so "Show tracker" then waits
-            above the message box. The desktop app's own ✕ and its side-panel
-            toggle don't always reach the mod: the toggle never tells the engine,
-            so with it the tracker can't know the pane is out of sight. */}
-        <Box key="top" flexDirection="row" gap={1}>
-          <Box flexGrow={1} flexShrink={1}>
-            {framing(
-              'title',
-              t.title === undefined ? (
-                <Text dimColor bold size="heading">
-                  Untitled conversation
-                </Text>
-              ) : (
-                <Text bold size="heading">
-                  {t.title}
-                </Text>
-              ),
-              t.title,
-            )}
-          </Box>
-          <Button key="hide" label="Hide" plain dimColor onPress={() => closePane($)} />
-        </Box>
+        {framing(
+          'title',
+          t.title === undefined ? (
+            <Text dimColor bold size="heading">
+              Untitled conversation
+            </Text>
+          ) : (
+            <Text bold size="heading">
+              {t.title}
+            </Text>
+          ),
+          t.title,
+        )}
         {framing(
           'goal',
           <Text dimColor>
@@ -1697,6 +1688,11 @@ export const register: Register = on => {
                 .catch(() => undefined)
             }}
           />
+          {/* Closes the pane as /tracker does, so "Show tracker" then waits above
+              the message box. The desktop app's own ✕ doesn't reach the mod, and
+              its side-panel toggle never tells the engine, so with it the tracker
+              can't know the pane is out of sight. */}
+          <Button key="close" label="Close Tracker" onPress={() => closePane($)} />
         </Box>
       </Box>
     )
