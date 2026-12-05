@@ -111,6 +111,11 @@ Getting the plugin into a cloud session:
 
 A tracker saved in a cloud session lives on that cloud machine, so it can be lost when the machine is reclaimed. To keep the pane while working away from your desk, use [Remote Control](https://code.claude.com/docs/en/remote-control.md): the session runs on your own machine, where the pane draws.
 
+### Troubleshooting in a cloud session
+
+- **Claude answers that `/tracker` isn't installed, or isn't a command.** The plugin didn't reach that session, so the slash command never ran and Claude saw `/tracker` as plain text. Nothing is wrong with the tracker or with your repository. Get the plugin in with the setup script above, then start a new session, or use Remote Control.
+- **A cloud session you reopen ends straight away with "The repository … could not be found … your credentials don't have access to it".** The tracker isn't involved and doesn't use GitHub. The cloud tries to clone the session's repository again when you return to it, and fails if the repository was renamed, deleted or made private, or if Claude's GitHub access no longer covers it. No turn runs, so nothing gets a chance to load. Check that the repository still exists and that the Claude GitHub app can reach it, or start a new session on a repository it can reach.
+
 ## What it costs, and where your data goes
 
 Each of Claude's replies costs one extra Claude Sonnet call through your own Claude Code session (your plan or API key), a few thousand tokens. So does each `/tracker add` or `/tracker edit`, each stretch read by **Scan earlier messages**, and a small one each time the guardrails' words change (to suggest checks). The brief in the system prompt adds its own few lines to every request. The Done check costs no tokens: it's a command run on your own machine, as you would run it. Trackers are saved as JSON under `~/.claude/conversation-tracker/`, one file per conversation id. Nothing else is sent anywhere. A post-mortem is an ordinary turn of your conversation: Claude publishes the page as a private Artifact on your claude.ai account where the session can, or writes it as a local HTML file.
