@@ -92,24 +92,11 @@ A path pattern matches at any depth (`migrations/**` covers `db/migrations/001.s
 
 Send each command as its own message: pasting several at once sends them to Claude as text.
 
-## Cloud sessions
+## Where it works
 
-Tested only in the Claude desktop app (Code tab) and the terminal (Claude Code 2.1.309+). It hasn't been tested in the VS Code extension. Panes don't draw in a cloud session (Claude Code on the web): see [Where mods run](https://code.claude.com/docs/en/plugins/mods/overview.md#where-mods-run). There, if the plugin reaches the session, the tracker still fills itself in, `/tracker` or `/tracker show` prints it as text, and `/tracker scan` fills it from the conversation so far.
+It works in the Claude desktop app (Code tab) and the terminal, Claude Code 2.1.309 or later. It hasn't been tested in the VS Code extension.
 
-Getting the plugin into a cloud session:
-
-- A repository's `.claude/settings.json` doesn't install plugins in cloud sessions, and plugins installed on your own machine don't carry over ([cloud environments](https://code.claude.com/docs/en/cloud-environments.md)).
-- One route, not yet confirmed to load: add these lines to your cloud environment's setup script.
-
-  ```
-  claude plugin marketplace add njwlnet/claude-code-conversation-tracker
-  claude plugin install conversation-tracker@njwlnet --scope user
-  ```
-
-- On a Team or Enterprise plan, an owner can turn it on for everyone through server-managed settings.
-- The setup script only runs when a new cloud session starts, and `/reload-plugins` doesn't run over a cloud session's remote connection, so a cloud session that's already running can't load the plugin. Start a new one.
-
-A tracker saved in a cloud session lives on that cloud machine, so it can be lost when the machine is reclaimed. To keep the pane while working away from your desk, use [Remote Control](https://code.claude.com/docs/en/remote-control.md): the session runs on your own machine, where the pane draws.
+It doesn't work in cloud sessions (Claude Code on the web, and cloud threads started from the Claude app). Plugins you install on your own machine don't carry over to a cloud session, so the tracker isn't there: typing `/tracker` in one only gets a reply that the command isn't installed. To use the tracker while away from your desk, use [Remote Control](https://code.claude.com/docs/en/remote-control.md), which runs the session on your own machine, where the tracker works.
 
 ## What it costs, and where your data goes
 
